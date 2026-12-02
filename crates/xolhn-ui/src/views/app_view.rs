@@ -216,6 +216,10 @@ impl XolhnApp {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search HN stories & comments..."));
 
+        // Safety net for state changes that skip an explicit `sync_*_pane`: any app notify
+        // re-syncs every pane. This runs as an effect outside the draw, so a pane notify here
+        // schedules a frame; panes only re-render when their snapshot changed.
+        let sync_sub = cx.observe_self(|app: &mut Self, cx| app.sync_all_panes(cx));
         let search_sub = cx.subscribe_in(
             &search_input,
             window,
@@ -340,7 +344,7 @@ impl XolhnApp {
             search_refreshing: false,
             search_req_id: 0,
             active_search_task: None,
-            _subscriptions: vec![search_sub],
+            _subscriptions: vec![search_sub, sync_sub],
 
             show_settings: false,
             mobile_tab: MobileTab::Feed,
@@ -2402,10 +2406,6 @@ impl Render for XolhnApp {
                 pane.remeasure();
                 cx.notify();
             });
-        } else {
-            // Safety net for state changes that skipped `sync_*_pane`: each pane compares the
-            // snapshot and only re-renders when something it shows changed.
-            self.sync_all_panes(cx);
         }
 
         let resolved_ui_font = self

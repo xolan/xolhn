@@ -180,36 +180,49 @@ impl ReaderPaneView {
 
     /// Applies `next` and re-renders only if something the pane shows changed.
     pub fn sync_state(&mut self, next: ReaderPaneState, cx: &mut Context<Self>) {
+        // Exhaustive destructure: adding a field to `ReaderPaneState` fails to compile here
+        // until it is compared and stored.
+        let ReaderPaneState {
+            story,
+            status,
+            is_job,
+            selftext_blocks,
+            visible_comments,
+            toolbar,
+            colors,
+            settings,
+            is_mobile,
+        } = next;
         // `XolhnApp::active_story_arc` may allocate a fresh `Arc` per call, so compare by value
         // when the pointers differ.
-        let same_story = match (&self.story, &next.story) {
+        let same_story = match (&self.story, &story) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
             (None, None) => true,
             _ => false,
         };
         let unchanged = same_story
-            && self.status == next.status
-            && self.is_job == next.is_job
-            && Arc::ptr_eq(&self.selftext_blocks, &next.selftext_blocks)
-            && Arc::ptr_eq(&self.visible_comments, &next.visible_comments)
-            && self.toolbar == next.toolbar
-            && self.colors == next.colors
-            && self.settings == next.settings
-            && self.is_mobile == next.is_mobile;
+            && self.status == status
+            && self.is_job == is_job
+            && Arc::ptr_eq(&self.selftext_blocks, &selftext_blocks)
+            && Arc::ptr_eq(&self.visible_comments, &visible_comments)
+            && self.toolbar == toolbar
+            && self.colors == colors
+            && self.settings == settings
+            && self.is_mobile == is_mobile;
         if unchanged {
             return;
         }
-        self.story = next.story;
-        self.status = next.status;
-        self.is_job = next.is_job;
-        self.selftext_blocks = next.selftext_blocks;
-        self.visible_comments = next.visible_comments;
-        self.toolbar = next.toolbar;
-        self.colors = next.colors;
-        self.ui_font = settings_font(next.settings.ui_font_family.as_deref());
-        self.user_mono_font = settings_font(next.settings.mono_font_family.as_deref());
-        self.settings = next.settings;
-        self.is_mobile = next.is_mobile;
+        self.story = story;
+        self.status = status;
+        self.is_job = is_job;
+        self.selftext_blocks = selftext_blocks;
+        self.visible_comments = visible_comments;
+        self.toolbar = toolbar;
+        self.colors = colors;
+        self.ui_font = settings_font(settings.ui_font_family.as_deref());
+        self.user_mono_font = settings_font(settings.mono_font_family.as_deref());
+        self.settings = settings;
+        self.is_mobile = is_mobile;
         cx.notify();
     }
 

@@ -146,29 +146,43 @@ impl SearchPaneView {
 
     /// Applies `next` and re-renders only if something the pane shows changed.
     pub fn sync_state(&mut self, next: SearchPaneState, cx: &mut Context<Self>) {
-        let unchanged = self.filter == next.filter
-            && self.sort == next.sort
-            && self.results == next.results
-            && Arc::ptr_eq(&self.hits, &next.hits)
-            && self.loading_more == next.loading_more
-            && self.refreshing == next.refreshing
-            && self.selected_story_id == next.selected_story_id
-            && self.colors == next.colors
-            && self.smooth_scrolling == next.smooth_scrolling
-            && self.is_mobile == next.is_mobile;
+        // Exhaustive destructure: adding a field to `SearchPaneState` fails to compile here
+        // until it is compared and stored.
+        let SearchPaneState {
+            filter,
+            sort,
+            results,
+            hits,
+            loading_more,
+            refreshing,
+            selected_story_id,
+            colors,
+            smooth_scrolling,
+            is_mobile,
+        } = next;
+        let unchanged = self.filter == filter
+            && self.sort == sort
+            && self.results == results
+            && Arc::ptr_eq(&self.hits, &hits)
+            && self.loading_more == loading_more
+            && self.refreshing == refreshing
+            && self.selected_story_id == selected_story_id
+            && self.colors == colors
+            && self.smooth_scrolling == smooth_scrolling
+            && self.is_mobile == is_mobile;
         if unchanged {
             return;
         }
-        self.filter = next.filter;
-        self.sort = next.sort;
-        self.results = next.results;
-        self.hits = next.hits;
-        self.loading_more = next.loading_more;
-        self.refreshing = next.refreshing;
-        self.selected_story_id = next.selected_story_id;
-        self.colors = next.colors;
-        self.smooth_scrolling = next.smooth_scrolling;
-        self.is_mobile = next.is_mobile;
+        self.filter = filter;
+        self.sort = sort;
+        self.results = results;
+        self.hits = hits;
+        self.loading_more = loading_more;
+        self.refreshing = refreshing;
+        self.selected_story_id = selected_story_id;
+        self.colors = colors;
+        self.smooth_scrolling = smooth_scrolling;
+        self.is_mobile = is_mobile;
         cx.notify();
     }
 

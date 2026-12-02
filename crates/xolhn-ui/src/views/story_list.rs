@@ -124,31 +124,46 @@ impl FeedPaneView {
 
     /// Applies `next` and re-renders only if something the pane shows changed.
     pub fn sync_state(&mut self, next: FeedPaneState, cx: &mut Context<Self>) {
-        let unchanged = self.active_feed == next.active_feed
-            && self.empty_status == next.empty_status
-            && Arc::ptr_eq(&self.stories, &next.stories)
-            && self.selected_story_id == next.selected_story_id
-            && self.has_more == next.has_more
-            && self.loading_more == next.loading_more
-            && self.refreshing == next.refreshing
-            && self.colors == next.colors
-            && self.mono_font_override == next.mono_font_override
-            && self.smooth_scrolling == next.smooth_scrolling
-            && self.is_mobile == next.is_mobile;
+        // Exhaustive destructure: adding a field to `FeedPaneState` fails to compile here
+        // until it is compared and stored.
+        let FeedPaneState {
+            active_feed,
+            empty_status,
+            stories,
+            selected_story_id,
+            has_more,
+            loading_more,
+            refreshing,
+            colors,
+            mono_font_override,
+            smooth_scrolling,
+            is_mobile,
+        } = next;
+        let unchanged = self.active_feed == active_feed
+            && self.empty_status == empty_status
+            && Arc::ptr_eq(&self.stories, &stories)
+            && self.selected_story_id == selected_story_id
+            && self.has_more == has_more
+            && self.loading_more == loading_more
+            && self.refreshing == refreshing
+            && self.colors == colors
+            && self.mono_font_override == mono_font_override
+            && self.smooth_scrolling == smooth_scrolling
+            && self.is_mobile == is_mobile;
         if unchanged {
             return;
         }
-        self.active_feed = next.active_feed;
-        self.empty_status = next.empty_status;
-        self.stories = next.stories;
-        self.selected_story_id = next.selected_story_id;
-        self.has_more = next.has_more;
-        self.loading_more = next.loading_more;
-        self.refreshing = next.refreshing;
-        self.colors = next.colors;
-        self.mono_font_override = next.mono_font_override;
-        self.smooth_scrolling = next.smooth_scrolling;
-        self.is_mobile = next.is_mobile;
+        self.active_feed = active_feed;
+        self.empty_status = empty_status;
+        self.stories = stories;
+        self.selected_story_id = selected_story_id;
+        self.has_more = has_more;
+        self.loading_more = loading_more;
+        self.refreshing = refreshing;
+        self.colors = colors;
+        self.mono_font_override = mono_font_override;
+        self.smooth_scrolling = smooth_scrolling;
+        self.is_mobile = is_mobile;
         cx.notify();
     }
 
