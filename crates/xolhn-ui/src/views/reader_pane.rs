@@ -49,9 +49,8 @@ pub fn reader_list_item_count(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReaderStatusSnapshot {
-    #[default]
     Idle,
     Loading,
     Loaded,
@@ -98,8 +97,8 @@ pub struct ReaderCallbacks {
     pub on_refresh: ActionCallback,
     pub on_toggle_comment: IdCallback,
     pub on_retry: ActionCallback,
-    pub on_back: Option<ActionCallback>,
-    pub on_next_root: Option<ActionCallback>,
+    pub on_back: ActionCallback,
+    pub on_next_root: ActionCallback,
 }
 
 /// Snapshot of display state pushed from `XolhnApp` into [`ReaderPaneView`] whenever thread
@@ -129,6 +128,9 @@ pub struct ReaderPaneView {
     toolbar: ReaderToolbarState,
     colors: UiColors,
     settings: AppSettings,
+    /// User-chosen fonts, converted once per sync instead of on every scroll frame.
+    ui_font: Option<SharedString>,
+    user_mono_font: Option<SharedString>,
     is_mobile: bool,
     callbacks: ReaderCallbacks,
     list_state: ListState,
@@ -151,6 +153,8 @@ impl ReaderPaneView {
             visible_comments: Arc::new(Vec::new()),
             toolbar: ReaderToolbarState::default(),
             colors,
+            ui_font: settings_font(settings.ui_font_family.as_deref()),
+            user_mono_font: settings_font(settings.mono_font_family.as_deref()),
             settings,
             is_mobile,
             callbacks,
@@ -183,6 +187,8 @@ impl ReaderPaneView {
         self.visible_comments = next.visible_comments;
         self.toolbar = next.toolbar;
         self.colors = next.colors;
+        self.ui_font = settings_font(next.settings.ui_font_family.as_deref());
+        self.user_mono_font = settings_font(next.settings.mono_font_family.as_deref());
         self.settings = next.settings;
         self.is_mobile = next.is_mobile;
         cx.notify();
@@ -228,6 +234,10 @@ impl ReaderPaneView {
     }
 }
 
+fn settings_font(font: Option<&str>) -> Option<SharedString> {
+    font.map(|font| SharedString::from(font.to_string()))
+}
+
 impl Render for ReaderPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let expected = self.expected_item_count();
@@ -240,18 +250,12 @@ impl Render for ReaderPaneView {
             return render_empty_prompt(&self.colors, &self.settings);
         };
 
-        let ui_font = self
-            .settings
-            .ui_font_family
-            .as_deref()
-            .map(|font| SharedString::from(font.to_string()));
+        let ui_font = self.ui_font.clone();
+        let custom_mono = self.user_mono_font.is_some();
         let mono_font = self
-            .settings
-            .mono_font_family
-            .as_deref()
-            .map(|font| SharedString::from(font.to_string()))
+            .user_mono_font
+            .clone()
             .unwrap_or_else(|| cx.theme().mono_font_family.clone());
-        let custom_mono = self.settings.mono_font_family.is_some();
         let line_height_mult = self.settings.line_height_density.multiplier();
         let a11y_active = window.is_a11y_active();
         let now_unix = current_unix_timestamp();
@@ -513,9 +517,7 @@ fn render_mobile_reader(
         .icon(IconName::ChevronLeft)
         .accessibility_label("Back to feed")
         .on_click(move |_, window, cx| {
-            if let Some(handler) = &on_back {
-                (handler)(window, cx);
-            }
+            (on_back)(window, cx);
         });
 
     let on_open_top = callbacks.on_open_url.clone();
@@ -667,7 +669,7 @@ fn render_mobile_reader(
         .child(pull_list)
         .vertical_scrollbar(list_state);
 
-    if has_comments && let Some(on_next_root) = on_next_root {
+    if has_comments {
         body = body.child(
             div().absolute().right_4().bottom_4().child(
                 Button::new("mobile-reader-next-root")

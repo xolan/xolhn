@@ -24,9 +24,8 @@ use crate::theme_bridge::UiColors;
 
 const FEED_ITEM_HEIGHT_HINT_PX: f32 = 68.0;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedEmptyStatus {
-    #[default]
     Loading,
     Error(String),
     Empty,

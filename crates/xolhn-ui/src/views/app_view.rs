@@ -42,7 +42,7 @@ use super::reader_pane::{
     self, ReaderCallbacks, ReaderPaneState, ReaderPaneView, ReaderStatusSnapshot,
     ReaderToolbarState,
 };
-use super::search_view::{SearchCallbacks, SearchPaneState, SearchPaneView};
+use super::search_view::{SearchCallbacks, SearchPageInfo, SearchPaneState, SearchPaneView};
 use super::settings_view::{self, SettingsCallbacks, SettingsScrollHandles};
 use super::story_list::{FeedCallbacks, FeedEmptyStatus, FeedPaneState, FeedPaneView};
 
@@ -280,14 +280,13 @@ impl XolhnApp {
             )
         });
         let search_input_for_pane = search_input.clone();
-        let search_pane = cx.new(|cx| {
+        let search_pane = cx.new(|_| {
             SearchPaneView::new(
                 search_input_for_pane,
                 search_callbacks,
                 initial_colors,
                 settings.smooth_scrolling,
                 initial_compact,
-                cx,
             )
         });
 
@@ -446,7 +445,7 @@ impl XolhnApp {
         let next = SearchPaneState {
             filter: self.search_filter,
             sort: self.search_sort,
-            results: self.search_state.clone(),
+            results: SearchPageInfo::from_load_state(&self.search_state),
             hits: Arc::clone(&self.search_hits),
             loading_more: self.loading_more_search,
             refreshing: self.search_refreshing,
@@ -1403,17 +1402,17 @@ impl XolhnApp {
                     }
                 });
             }),
-            on_back: Some(Rc::new(move |_window: &mut Window, cx: &mut App| {
+            on_back: Rc::new(move |_window: &mut Window, cx: &mut App| {
                 let _ = weak_back.update(cx, |app, cx| {
                     app.mobile_showing_thread = false;
                     cx.notify();
                 });
-            })),
-            on_next_root: Some(Rc::new(move |_window: &mut Window, cx: &mut App| {
+            }),
+            on_next_root: Rc::new(move |_window: &mut Window, cx: &mut App| {
                 let _ = weak_next.update(cx, |app, cx| {
                     app.jump_to_next_root_comment(cx);
                 });
-            })),
+            }),
         }
     }
 

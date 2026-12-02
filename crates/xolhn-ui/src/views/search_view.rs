@@ -6,7 +6,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ListAlignment, ListState,
     MouseButton, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    Window, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -51,10 +51,33 @@ pub struct SearchCallbacks {
 }
 
 /// Snapshot of display state pushed from `XolhnApp` into [`SearchPaneView`].
+/// Page counters the search pane needs from `SearchResults`, without copying the hit list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchPageInfo {
+    pub page: usize,
+    pub nb_pages: usize,
+    pub nb_hits: usize,
+}
+
+impl SearchPageInfo {
+    pub fn from_load_state(state: &LoadState<SearchResults>) -> LoadState<Self> {
+        match state {
+            LoadState::Idle => LoadState::Idle,
+            LoadState::Loading => LoadState::Loading,
+            LoadState::Error(err) => LoadState::Error(err.clone()),
+            LoadState::Loaded(res) => LoadState::Loaded(Self {
+                page: res.page,
+                nb_pages: res.nb_pages,
+                nb_hits: res.nb_hits,
+            }),
+        }
+    }
+}
+
 pub struct SearchPaneState {
     pub filter: SearchFilter,
     pub sort: SearchSort,
-    pub results: LoadState<SearchResults>,
+    pub results: LoadState<SearchPageInfo>,
     pub hits: Arc<Vec<PreparedSearchHit>>,
     pub loading_more: bool,
     pub refreshing: bool,
@@ -70,10 +93,9 @@ pub struct SearchPaneState {
 /// the search pane while sibling cached panes (reader) replay from GPUI's view cache.
 pub struct SearchPaneView {
     search_input: Entity<InputState>,
-    _input_sub: Subscription,
     filter: SearchFilter,
     sort: SearchSort,
-    results: LoadState<SearchResults>,
+    results: LoadState<SearchPageInfo>,
     hits: Arc<Vec<PreparedSearchHit>>,
     loading_more: bool,
     refreshing: bool,
@@ -94,12 +116,9 @@ impl SearchPaneView {
         colors: UiColors,
         smooth_scrolling: bool,
         is_mobile: bool,
-        cx: &mut Context<Self>,
     ) -> Self {
-        let input_sub = cx.observe(&search_input, |_, _, cx| cx.notify());
         Self {
             search_input,
-            _input_sub: input_sub,
             filter: SearchFilter::default(),
             sort: SearchSort::default(),
             results: LoadState::Idle,
@@ -216,7 +235,7 @@ pub fn render_search_panel(
     search_input: &Entity<InputState>,
     filter: SearchFilter,
     sort: SearchSort,
-    results: &LoadState<SearchResults>,
+    results: &LoadState<SearchPageInfo>,
     hits: Arc<Vec<PreparedSearchHit>>,
     loading_more: bool,
     refreshing: bool,
@@ -343,7 +362,7 @@ fn render_search_header(
 fn render_filter_sort_toolbar(
     active_filter: SearchFilter,
     sort: SearchSort,
-    results: &LoadState<SearchResults>,
+    results: &LoadState<SearchPageInfo>,
     colors: &UiColors,
     callbacks: &SearchCallbacks,
 ) -> AnyElement {
@@ -445,7 +464,7 @@ fn render_filter_sort_toolbar(
 
 #[allow(clippy::too_many_arguments)]
 fn render_results_body(
-    results: &LoadState<SearchResults>,
+    results: &LoadState<SearchPageInfo>,
     hits: Arc<Vec<PreparedSearchHit>>,
     loading_more: bool,
     refreshing: bool,
