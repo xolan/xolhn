@@ -215,6 +215,12 @@ impl Render for FeedPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let expected = self.expected_item_count();
         if self.list_state.item_count() != expected {
+            // Fallback only: the app should already have spliced or reset the list right after
+            // syncing. Landing here resets the scroll position, so flag the missed update.
+            log::warn!(
+                "feed pane list count {} != expected {expected}; resetting list",
+                self.list_state.item_count()
+            );
             self.list_state
                 .reset_with_uniform_height(expected, px(FEED_ITEM_HEIGHT_HINT_PX));
         }

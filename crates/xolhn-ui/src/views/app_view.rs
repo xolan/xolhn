@@ -220,6 +220,9 @@ impl XolhnApp {
         // re-syncs every pane. This runs as an effect outside the draw, so a pane notify here
         // schedules a frame; panes only re-render when their snapshot changed.
         let sync_sub = cx.observe_self(|app: &mut Self, cx| app.sync_all_panes(cx));
+        let layout_sub = cx.observe_window_bounds(window, |app: &mut Self, window, cx| {
+            app.handle_layout_change(window, cx);
+        });
         let search_sub = cx.subscribe_in(
             &search_input,
             window,
@@ -344,7 +347,7 @@ impl XolhnApp {
             search_refreshing: false,
             search_req_id: 0,
             active_search_task: None,
-            _subscriptions: vec![search_sub, sync_sub],
+            _subscriptions: vec![search_sub, sync_sub, layout_sub],
 
             show_settings: false,
             mobile_tab: MobileTab::Feed,
@@ -366,12 +369,33 @@ impl XolhnApp {
         };
 
         app.load_feed(FeedKind::Top, 0, false, false, cx);
+        app.spawn_relative_time_refresh(cx);
         app
     }
 
     // -------------------------------------------------------------------------
     // Isolated Pane Synchronization & Async Data Loading
     // -------------------------------------------------------------------------
+
+    /// Cached feed and search panes only re-render on their own changes, so nudge them once a
+    /// minute to keep "N minutes ago" labels current while another pane has focus.
+    fn spawn_relative_time_refresh(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                let alive = this.update(cx, |app, cx| {
+                    app.feed_pane.update(cx, |_, cx| cx.notify());
+                    app.search_pane.update(cx, |_, cx| cx.notify());
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 
     fn cancel_all_smooth_scrolls(&self, cx: &mut Context<Self>) {
         self.feed_pane
@@ -387,6 +411,30 @@ impl XolhnApp {
 
     fn current_is_mobile(&self) -> bool {
         self.last_is_compact.unwrap_or_else(gpui_kit::is_mobile)
+    }
+
+    /// Re-syncs panes when the window crosses the compact breakpoint. Runs from a window bounds
+    /// observer, outside the draw phase, so the pane notifies schedule a frame.
+    fn handle_layout_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let is_compact = is_compact_layout(window);
+        if self.last_is_compact == Some(is_compact) {
+            return;
+        }
+        self.last_is_compact = Some(is_compact);
+        self.sync_all_panes(cx);
+        self.reader_pane.update(cx, |pane, cx| {
+            pane.reset_list();
+            cx.notify();
+        });
+        self.feed_pane.update(cx, |pane, cx| {
+            pane.remeasure();
+            cx.notify();
+        });
+        self.search_pane.update(cx, |pane, cx| {
+            pane.remeasure();
+            cx.notify();
+        });
+        cx.notify();
     }
 
     fn sync_feed_pane(&self, cx: &mut Context<Self>) {
@@ -2390,23 +2438,6 @@ impl Render for XolhnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = UiColors::from(self.settings.theme);
         let is_compact = is_compact_layout(window);
-
-        if self.last_is_compact != Some(is_compact) {
-            self.last_is_compact = Some(is_compact);
-            self.sync_all_panes(cx);
-            self.reader_pane.update(cx, |pane, cx| {
-                pane.reset_list();
-                cx.notify();
-            });
-            self.feed_pane.update(cx, |pane, cx| {
-                pane.remeasure();
-                cx.notify();
-            });
-            self.search_pane.update(cx, |pane, cx| {
-                pane.remeasure();
-                cx.notify();
-            });
-        }
 
         let resolved_ui_font = self
             .settings
