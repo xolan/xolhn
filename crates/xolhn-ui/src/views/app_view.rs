@@ -1767,7 +1767,7 @@ impl XolhnApp {
             );
 
         // Mount InputState in at most one location per frame: top bar when browsing feeds,
-        // or inside search_view::render_search_panel when search_mode is active.
+        // or in `render_search_section` (outside the cached search pane) when search_mode is active.
         let center_search: AnyElement = if self.search_mode {
             let query = self.search_input.read(cx).value();
             let summary = if query.trim().is_empty() {

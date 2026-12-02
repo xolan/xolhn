@@ -101,7 +101,7 @@ fn render_prepared_paragraph(
 
     // Fast path for plain paragraphs with no links or inline styles: avoids StyledText,
     // InteractiveText, hitboxes, element-state maps, and per-paragraph mouse-move handlers
-    // while keeping screen-reader label support when assistive tech is active.
+    // `Text` with an id is still exposed to screen readers as `Role::Label`.
     wrapper
         .child(Text::new((id_tag, block_key).into(), para.text.clone()))
         .into_any_element()

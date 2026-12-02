@@ -87,7 +87,8 @@ pub struct SearchPaneState {
     pub is_mobile: bool,
 }
 
-/// Isolated GPUI view entity for the search header, toolbar, and virtualized results list.
+/// Isolated GPUI view entity for the search toolbar and virtualized results list. The search
+/// input row is deliberately not part of it; see [`render_search_header`].
 ///
 /// Owning `ListState` inside its own entity ensures scrolling search results only re-renders
 /// the search pane while sibling cached panes (reader) replay from GPUI's view cache.
