@@ -144,7 +144,21 @@ impl SearchPaneView {
         search_list_item_count(self.hits.len(), self.results.is_error(), has_more)
     }
 
+    /// Applies `next` and re-renders only if something the pane shows changed.
     pub fn sync_state(&mut self, next: SearchPaneState, cx: &mut Context<Self>) {
+        let unchanged = self.filter == next.filter
+            && self.sort == next.sort
+            && self.results == next.results
+            && Arc::ptr_eq(&self.hits, &next.hits)
+            && self.loading_more == next.loading_more
+            && self.refreshing == next.refreshing
+            && self.selected_story_id == next.selected_story_id
+            && self.colors == next.colors
+            && self.smooth_scrolling == next.smooth_scrolling
+            && self.is_mobile == next.is_mobile;
+        if unchanged {
+            return;
+        }
         self.filter = next.filter;
         self.sort = next.sort;
         self.results = next.results;

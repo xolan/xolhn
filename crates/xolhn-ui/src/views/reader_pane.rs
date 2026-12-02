@@ -158,8 +158,7 @@ impl ReaderPaneView {
             settings,
             is_mobile,
             callbacks,
-            // Zero overdraw avoids measuring off-screen comments that are immediately evicted
-            // by GPUI's 1-frame LineLayoutCache and then shaped a second time on scroll-in.
+            // Zero overdraw: only lay out (and shape) comments that are actually on screen.
             list_state: ListState::new(0, ListAlignment::Top, px(0.)),
             smooth_scroll: SmoothScrollState::new(),
             pull_to_refresh: PullToRefreshState::new(),
@@ -179,7 +178,27 @@ impl ReaderPaneView {
         )
     }
 
+    /// Applies `next` and re-renders only if something the pane shows changed.
     pub fn sync_state(&mut self, next: ReaderPaneState, cx: &mut Context<Self>) {
+        // `XolhnApp::active_story_arc` may allocate a fresh `Arc` per call, so compare by value
+        // when the pointers differ.
+        let same_story = match (&self.story, &next.story) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        let unchanged = same_story
+            && self.status == next.status
+            && self.is_job == next.is_job
+            && Arc::ptr_eq(&self.selftext_blocks, &next.selftext_blocks)
+            && Arc::ptr_eq(&self.visible_comments, &next.visible_comments)
+            && self.toolbar == next.toolbar
+            && self.colors == next.colors
+            && self.settings == next.settings
+            && self.is_mobile == next.is_mobile;
+        if unchanged {
+            return;
+        }
         self.story = next.story;
         self.status = next.status;
         self.is_job = next.is_job;

@@ -122,7 +122,22 @@ impl FeedPaneView {
         }
     }
 
+    /// Applies `next` and re-renders only if something the pane shows changed.
     pub fn sync_state(&mut self, next: FeedPaneState, cx: &mut Context<Self>) {
+        let unchanged = self.active_feed == next.active_feed
+            && self.empty_status == next.empty_status
+            && Arc::ptr_eq(&self.stories, &next.stories)
+            && self.selected_story_id == next.selected_story_id
+            && self.has_more == next.has_more
+            && self.loading_more == next.loading_more
+            && self.refreshing == next.refreshing
+            && self.colors == next.colors
+            && self.mono_font_override == next.mono_font_override
+            && self.smooth_scrolling == next.smooth_scrolling
+            && self.is_mobile == next.is_mobile;
+        if unchanged {
+            return;
+        }
         self.active_feed = next.active_feed;
         self.empty_status = next.empty_status;
         self.stories = next.stories;

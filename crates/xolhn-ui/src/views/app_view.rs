@@ -467,7 +467,10 @@ impl XolhnApp {
 
     fn reset_reader_list_state(&self, cx: &mut Context<Self>) {
         self.sync_reader_pane(cx);
-        self.reader_pane.update(cx, |pane, _| pane.reset_list());
+        self.reader_pane.update(cx, |pane, cx| {
+            pane.reset_list();
+            cx.notify();
+        });
     }
 
     fn rebuild_cached_visible_comments(&mut self) {
@@ -500,7 +503,10 @@ impl XolhnApp {
         if append {
             self.loading_more_feed = true;
             self.sync_feed_pane(cx);
-            self.feed_pane.update(cx, |pane, _| pane.remeasure_tail());
+            self.feed_pane.update(cx, |pane, cx| {
+                pane.remeasure_tail();
+                cx.notify();
+            });
         } else {
             self.loading_more_feed = false;
             self.feed_refreshing = force_refresh && !self.stories.is_empty();
@@ -508,7 +514,10 @@ impl XolhnApp {
                 self.stories = Arc::new(Vec::new());
                 self.feed_page = 0;
                 self.feed_nb_pages = 0;
-                self.feed_pane.update(cx, |pane, _| pane.reset_empty());
+                self.feed_pane.update(cx, |pane, cx| {
+                    pane.reset_empty();
+                    cx.notify();
+                });
             }
             if !force_refresh || self.stories.is_empty() {
                 self.feed_state = LoadState::Loading;
@@ -549,10 +558,15 @@ impl XolhnApp {
                             let new_len = app.stories.len();
                             app.sync_feed_pane(cx);
                             if append {
-                                app.feed_pane
-                                    .update(cx, |pane, _| pane.splice_appended(prev_len, new_len));
+                                app.feed_pane.update(cx, |pane, cx| {
+                                    pane.splice_appended(prev_len, new_len);
+                                    cx.notify();
+                                });
                             } else {
-                                app.feed_pane.update(cx, |pane, _| pane.reset_list());
+                                app.feed_pane.update(cx, |pane, cx| {
+                                    pane.reset_list();
+                                    cx.notify();
+                                });
                             }
 
                             if !append
@@ -567,7 +581,10 @@ impl XolhnApp {
                             let msg = err.to_string();
                             if append && !app.stories.is_empty() {
                                 app.sync_feed_pane(cx);
-                                app.feed_pane.update(cx, |pane, _| pane.remeasure_tail());
+                                app.feed_pane.update(cx, |pane, cx| {
+                                    pane.remeasure_tail();
+                                    cx.notify();
+                                });
                                 app.show_toast(format!("Could not load more: {msg}"), cx);
                             } else if force_refresh && !app.stories.is_empty() {
                                 app.sync_feed_pane(cx);
@@ -615,9 +632,10 @@ impl XolhnApp {
                     .as_deref()
                     .and_then(|s| s.text_html.as_deref()),
             );
-            self.reader_pane.update(cx, |pane, _| {
+            self.reader_pane.update(cx, |pane, cx| {
                 pane.cancel_smooth_scroll();
                 pane.reset_pull_to_refresh();
+                cx.notify();
             });
             self.reset_reader_list_state(cx);
             HashSet::new()
@@ -721,7 +739,10 @@ impl XolhnApp {
         if append {
             self.loading_more_search = true;
             self.sync_search_pane(cx);
-            self.search_pane.update(cx, |pane, _| pane.remeasure_tail());
+            self.search_pane.update(cx, |pane, cx| {
+                pane.remeasure_tail();
+                cx.notify();
+            });
         } else {
             self.loading_more_search = false;
             let refreshing_existing = force_refresh && !self.search_hits.is_empty();
@@ -732,7 +753,10 @@ impl XolhnApp {
                 self.search_page = 0;
                 self.search_nb_pages = 0;
                 self.search_state = LoadState::Loading;
-                self.search_pane.update(cx, |pane, _| pane.reset_empty());
+                self.search_pane.update(cx, |pane, cx| {
+                    pane.reset_empty();
+                    cx.notify();
+                });
             }
             self.sync_search_pane(cx);
         }
@@ -780,18 +804,25 @@ impl XolhnApp {
 
                             app.sync_search_pane(cx);
                             if append {
-                                app.search_pane.update(cx, |pane, _| {
+                                app.search_pane.update(cx, |pane, cx| {
                                     pane.splice_appended(prev_hit_count, prev_total);
+                                    cx.notify();
                                 });
                             } else {
-                                app.search_pane.update(cx, |pane, _| pane.reset_list());
+                                app.search_pane.update(cx, |pane, cx| {
+                                    pane.reset_list();
+                                    cx.notify();
+                                });
                             }
                         }
                         Err(err) => {
                             let msg = err.to_string();
                             if append && !app.search_hits.is_empty() {
                                 app.sync_search_pane(cx);
-                                app.search_pane.update(cx, |pane, _| pane.remeasure_tail());
+                                app.search_pane.update(cx, |pane, cx| {
+                                    pane.remeasure_tail();
+                                    cx.notify();
+                                });
                                 app.show_toast(format!("Could not load more results: {msg}"), cx);
                             } else if force_refresh && !app.search_hits.is_empty() {
                                 app.sync_search_pane(cx);
@@ -818,7 +849,10 @@ impl XolhnApp {
         self.search_nb_pages = 0;
         self.loading_more_search = false;
         self.search_refreshing = false;
-        self.search_pane.update(cx, |pane, _| pane.reset_empty());
+        self.search_pane.update(cx, |pane, cx| {
+            pane.reset_empty();
+            cx.notify();
+        });
         self.sync_search_pane(cx);
     }
 
@@ -949,13 +983,14 @@ impl XolhnApp {
         );
 
         self.sync_reader_pane(cx);
-        self.reader_pane.update(cx, |pane, _| {
+        self.reader_pane.update(cx, |pane, cx| {
             pane.cancel_smooth_scroll();
             if let Some((old_range, new_count)) = splice {
                 pane.splice_comments(old_range, new_count, expected_before);
             } else {
                 pane.reset_list();
             }
+            cx.notify();
         });
         cx.notify();
     }
@@ -1035,9 +1070,18 @@ impl XolhnApp {
         }
 
         self.sync_all_panes(cx);
-        self.reader_pane.update(cx, |pane, _| pane.remeasure());
-        self.feed_pane.update(cx, |pane, _| pane.remeasure());
-        self.search_pane.update(cx, |pane, _| pane.remeasure());
+        self.reader_pane.update(cx, |pane, cx| {
+            pane.remeasure();
+            cx.notify();
+        });
+        self.feed_pane.update(cx, |pane, cx| {
+            pane.remeasure();
+            cx.notify();
+        });
+        self.search_pane.update(cx, |pane, cx| {
+            pane.remeasure();
+            cx.notify();
+        });
 
         let seq = self.settings_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let latest_seq = Arc::clone(&self.settings_save_seq);
@@ -2346,9 +2390,22 @@ impl Render for XolhnApp {
         if self.last_is_compact != Some(is_compact) {
             self.last_is_compact = Some(is_compact);
             self.sync_all_panes(cx);
-            self.reader_pane.update(cx, |pane, _| pane.reset_list());
-            self.feed_pane.update(cx, |pane, _| pane.remeasure());
-            self.search_pane.update(cx, |pane, _| pane.remeasure());
+            self.reader_pane.update(cx, |pane, cx| {
+                pane.reset_list();
+                cx.notify();
+            });
+            self.feed_pane.update(cx, |pane, cx| {
+                pane.remeasure();
+                cx.notify();
+            });
+            self.search_pane.update(cx, |pane, cx| {
+                pane.remeasure();
+                cx.notify();
+            });
+        } else {
+            // Safety net for state changes that skipped `sync_*_pane`: each pane compares the
+            // snapshot and only re-renders when something it shows changed.
+            self.sync_all_panes(cx);
         }
 
         let resolved_ui_font = self

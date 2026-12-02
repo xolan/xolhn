@@ -190,25 +190,23 @@ impl PreparedParagraph {
             full_text.push_str(&span.text);
             let end = full_text.len();
 
-            if start < end && full_text.is_char_boundary(start) && full_text.is_char_boundary(end) {
-                let is_link = span.link.is_some();
-                if let Some(url) = &span.link {
-                    link_ranges.push(start..end);
-                    link_urls.push(url.clone());
-                }
+            let is_link = span.link.is_some();
+            if let Some(url) = &span.link {
+                link_ranges.push(start..end);
+                link_urls.push(url.clone());
+            }
 
-                let style = PreparedSpanStyle {
-                    bold: span.bold,
-                    italic: span.italic,
-                    code: span.code,
-                    is_link,
-                };
-                if !style.is_plain() {
-                    styled_runs.push(PreparedStyledRun {
-                        range: start..end,
-                        style,
-                    });
-                }
+            let style = PreparedSpanStyle {
+                bold: span.bold,
+                italic: span.italic,
+                code: span.code,
+                is_link,
+            };
+            if !style.is_plain() {
+                styled_runs.push(PreparedStyledRun {
+                    range: start..end,
+                    style,
+                });
             }
         }
 
