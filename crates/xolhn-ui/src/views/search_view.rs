@@ -92,7 +92,6 @@ pub struct SearchPaneState {
 /// Owning `ListState` inside its own entity ensures scrolling search results only re-renders
 /// the search pane while sibling cached panes (reader) replay from GPUI's view cache.
 pub struct SearchPaneView {
-    search_input: Entity<InputState>,
     filter: SearchFilter,
     sort: SearchSort,
     results: LoadState<SearchPageInfo>,
@@ -111,14 +110,12 @@ pub struct SearchPaneView {
 
 impl SearchPaneView {
     pub fn new(
-        search_input: Entity<InputState>,
         callbacks: SearchCallbacks,
         colors: UiColors,
         smooth_scrolling: bool,
         is_mobile: bool,
     ) -> Self {
         Self {
-            search_input,
             filter: SearchFilter::default(),
             sort: SearchSort::default(),
             results: LoadState::Idle,
@@ -244,7 +241,6 @@ impl Render for SearchPaneView {
         }
 
         render_search_panel(
-            &self.search_input,
             self.filter,
             self.sort,
             &self.results,
@@ -266,7 +262,6 @@ impl Render for SearchPaneView {
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_search_panel(
-    search_input: &Entity<InputState>,
     filter: SearchFilter,
     sort: SearchSort,
     results: &LoadState<SearchPageInfo>,
@@ -284,15 +279,6 @@ pub fn render_search_panel(
     callbacks: SearchCallbacks,
 ) -> AnyElement {
     let ui_colors = *colors;
-    let has_active_state = !results.is_idle() || !hits.is_empty();
-
-    let header = render_search_header(
-        search_input,
-        has_active_state,
-        &ui_colors,
-        is_mobile,
-        &callbacks,
-    );
     let toolbar = render_filter_sort_toolbar(filter, sort, results, &ui_colors, &callbacks);
     let body = render_results_body(
         results,
@@ -316,13 +302,15 @@ pub fn render_search_panel(
         .min_h_0()
         .bg(ui_colors.bg)
         .text_color(ui_colors.text)
-        .child(header)
         .child(toolbar)
         .child(body)
         .into_any_element()
 }
 
-fn render_search_header(
+/// Search input row. Rendered by the app, outside the cached [`SearchPaneView`]: the embedded
+/// `InputState` view notifies on every keystroke and cursor blink, and GPUI marks its ancestors
+/// dirty, so keeping it outside lets the results list replay from the view cache.
+pub fn render_search_header(
     search_input: &Entity<InputState>,
     has_active_state: bool,
     colors: &UiColors,

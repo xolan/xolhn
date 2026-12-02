@@ -181,6 +181,7 @@ pub struct XolhnApp {
     feed_pane: Entity<FeedPaneView>,
     reader_pane: Entity<ReaderPaneView>,
     search_pane: Entity<SearchPaneView>,
+    search_callbacks: SearchCallbacks,
     settings_scroll: ScrollHandle,
     ui_fonts_scroll: UniformListScrollHandle,
     mono_fonts_scroll: UniformListScrollHandle,
@@ -286,11 +287,10 @@ impl XolhnApp {
                 initial_compact,
             )
         });
-        let search_input_for_pane = search_input.clone();
+        let search_callbacks_for_pane = search_callbacks.clone();
         let search_pane = cx.new(|_| {
             SearchPaneView::new(
-                search_input_for_pane,
-                search_callbacks,
+                search_callbacks_for_pane,
                 initial_colors,
                 settings.smooth_scrolling,
                 initial_compact,
@@ -359,6 +359,7 @@ impl XolhnApp {
             feed_pane,
             reader_pane,
             search_pane,
+            search_callbacks,
             settings_scroll: ScrollHandle::new(),
             ui_fonts_scroll: UniformListScrollHandle::new(),
             mono_fonts_scroll: UniformListScrollHandle::new(),
@@ -377,8 +378,8 @@ impl XolhnApp {
     // Isolated Pane Synchronization & Async Data Loading
     // -------------------------------------------------------------------------
 
-    /// Cached feed and search panes only re-render on their own changes, so nudge them once a
-    /// minute to keep "N minutes ago" labels current while another pane has focus.
+    /// Cached panes only re-render on their own changes, so nudge them once a minute to keep
+    /// "N minutes ago" labels current while another pane has focus.
     fn spawn_relative_time_refresh(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
@@ -387,6 +388,7 @@ impl XolhnApp {
                     .await;
                 let alive = this.update(cx, |app, cx| {
                     app.feed_pane.update(cx, |_, cx| cx.notify());
+                    app.reader_pane.update(cx, |_, cx| cx.notify());
                     app.search_pane.update(cx, |_, cx| cx.notify());
                 });
                 if alive.is_err() {
@@ -1069,8 +1071,6 @@ impl XolhnApp {
     fn toggle_comment_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.comment_sort = self.settings.comment_sort.toggle();
         self.last_jumped_root_child = None;
-        let is_mobile = is_compact_layout(window);
-        self.last_is_compact = Some(is_mobile);
         self.reader_pane
             .update(cx, |pane, _| pane.cancel_smooth_scroll());
         self.rebuild_cached_visible_comments();
@@ -2094,6 +2094,30 @@ impl XolhnApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .child(self.render_search_section(&ui_colors)),
+            )
+            .into_any_element()
+    }
+
+    /// Search input row (owned by the app so keystrokes and cursor blinks don't invalidate the
+    /// cached results pane) above the cached [`SearchPaneView`].
+    fn render_search_section(&self, colors: &UiColors) -> AnyElement {
+        let has_active_state = !self.search_state.is_idle() || !self.search_hits.is_empty();
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(super::search_view::render_search_header(
+                &self.search_input,
+                has_active_state,
+                colors,
+                self.current_is_mobile(),
+                &self.search_callbacks,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .child(self.search_pane.clone().cached(cached_fill_style())),
             )
             .into_any_element()
@@ -2214,11 +2238,7 @@ impl XolhnApp {
         } else {
             let body: AnyElement = match self.mobile_tab {
                 MobileTab::Feed => self.render_mobile_feed_pane(&ui_colors, cx),
-                MobileTab::Search => self
-                    .search_pane
-                    .clone()
-                    .cached(cached_fill_style())
-                    .into_any_element(),
+                MobileTab::Search => self.render_search_section(&ui_colors),
                 MobileTab::Settings => {
                     let callbacks = self.build_settings_callbacks(true, cx);
                     settings_view::render_settings_panel(
