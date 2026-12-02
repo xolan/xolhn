@@ -4,8 +4,9 @@ use super::{ActionCallback, IdCallback, SearchFilterCallback, UrlCallback};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Entity, InteractiveElement as _, IntoElement as _, ListState, MouseButton,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ListAlignment, ListState,
+    MouseButton, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -14,12 +15,15 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use xolhn_core::model::{
     SearchCommentHit, SearchFilter, SearchHit, SearchResults, SearchSort, Story,
+    current_unix_timestamp,
 };
 
 use crate::pull_to_refresh::{PullToRefreshState, PullToRefreshTarget, pull_to_refresh};
 use crate::smooth_scroll::{SmoothScrollState, SmoothScrollTarget, smooth_scroll};
 use crate::state::{LoadState, PreparedSearchHit};
 use crate::theme_bridge::UiColors;
+
+const SEARCH_ITEM_HEIGHT_HINT_PX: f32 = 96.0;
 
 /// Returns the number of list items rendered in [`gpui::list`] when search hits are non-empty.
 pub fn search_list_item_count(
@@ -44,6 +48,167 @@ pub struct SearchCallbacks {
     pub on_select_story: IdCallback,
     pub on_open_url: UrlCallback,
     pub on_load_more: ActionCallback,
+}
+
+/// Snapshot of display state pushed from `XolhnApp` into [`SearchPaneView`].
+pub struct SearchPaneState {
+    pub filter: SearchFilter,
+    pub sort: SearchSort,
+    pub results: LoadState<SearchResults>,
+    pub hits: Arc<Vec<PreparedSearchHit>>,
+    pub loading_more: bool,
+    pub refreshing: bool,
+    pub selected_story_id: Option<u64>,
+    pub colors: UiColors,
+    pub smooth_scrolling: bool,
+    pub is_mobile: bool,
+}
+
+/// Isolated GPUI view entity for the search header, toolbar, and virtualized results list.
+///
+/// Owning `ListState` inside its own entity ensures scrolling search results only re-renders
+/// the search pane while sibling cached panes (reader) replay from GPUI's view cache.
+pub struct SearchPaneView {
+    search_input: Entity<InputState>,
+    _input_sub: Subscription,
+    filter: SearchFilter,
+    sort: SearchSort,
+    results: LoadState<SearchResults>,
+    hits: Arc<Vec<PreparedSearchHit>>,
+    loading_more: bool,
+    refreshing: bool,
+    selected_story_id: Option<u64>,
+    colors: UiColors,
+    smooth_scrolling: bool,
+    is_mobile: bool,
+    callbacks: SearchCallbacks,
+    list_state: ListState,
+    smooth_scroll: SmoothScrollState,
+    pull_to_refresh: PullToRefreshState,
+}
+
+impl SearchPaneView {
+    pub fn new(
+        search_input: Entity<InputState>,
+        callbacks: SearchCallbacks,
+        colors: UiColors,
+        smooth_scrolling: bool,
+        is_mobile: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input_sub = cx.observe(&search_input, |_, _, cx| cx.notify());
+        Self {
+            search_input,
+            _input_sub: input_sub,
+            filter: SearchFilter::default(),
+            sort: SearchSort::default(),
+            results: LoadState::Idle,
+            hits: Arc::new(Vec::new()),
+            loading_more: false,
+            refreshing: false,
+            selected_story_id: None,
+            colors,
+            smooth_scrolling,
+            is_mobile,
+            callbacks,
+            list_state: ListState::new(0, ListAlignment::Top, px(0.)),
+            smooth_scroll: SmoothScrollState::new(),
+            pull_to_refresh: PullToRefreshState::new(),
+        }
+    }
+
+    pub fn expected_item_count(&self) -> usize {
+        let has_more = self
+            .results
+            .data()
+            .is_some_and(|res| res.page + 1 < res.nb_pages);
+        search_list_item_count(self.hits.len(), self.results.is_error(), has_more)
+    }
+
+    pub fn sync_state(&mut self, next: SearchPaneState, cx: &mut Context<Self>) {
+        self.filter = next.filter;
+        self.sort = next.sort;
+        self.results = next.results;
+        self.hits = next.hits;
+        self.loading_more = next.loading_more;
+        self.refreshing = next.refreshing;
+        self.selected_story_id = next.selected_story_id;
+        self.colors = next.colors;
+        self.smooth_scrolling = next.smooth_scrolling;
+        self.is_mobile = next.is_mobile;
+        cx.notify();
+    }
+
+    pub fn reset_empty(&self) {
+        self.smooth_scroll.cancel();
+        self.pull_to_refresh.reset();
+        self.list_state.reset(0);
+    }
+
+    pub fn reset_list(&self) {
+        self.list_state
+            .reset_with_uniform_height(self.expected_item_count(), px(SEARCH_ITEM_HEIGHT_HINT_PX));
+    }
+
+    pub fn splice_appended(&self, prev_hit_count: usize, prev_total: usize) {
+        let new_total = self.expected_item_count();
+        if prev_hit_count > 0 && prev_total >= prev_hit_count {
+            let new_tail = new_total.saturating_sub(prev_hit_count);
+            self.list_state.splice(prev_hit_count..prev_total, new_tail);
+        } else {
+            self.reset_list();
+        }
+    }
+
+    pub fn remeasure_tail(&self) {
+        let total = self.expected_item_count();
+        if total > 0 {
+            self.list_state.remeasure_items((total - 1)..total);
+        }
+    }
+
+    pub fn remeasure(&self) {
+        self.list_state.remeasure();
+    }
+
+    pub fn cancel_smooth_scroll(&self) {
+        self.smooth_scroll.cancel();
+    }
+
+    pub fn scroll_to_reveal_item(&self, idx: usize, cx: &mut Context<Self>) {
+        self.smooth_scroll.cancel();
+        self.list_state.scroll_to_reveal_item(idx);
+        cx.notify();
+    }
+}
+
+impl Render for SearchPaneView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let expected = self.expected_item_count();
+        if self.list_state.item_count() != expected {
+            self.list_state
+                .reset_with_uniform_height(expected, px(SEARCH_ITEM_HEIGHT_HINT_PX));
+        }
+
+        render_search_panel(
+            &self.search_input,
+            self.filter,
+            self.sort,
+            &self.results,
+            Arc::clone(&self.hits),
+            self.loading_more,
+            self.refreshing,
+            self.selected_story_id,
+            &self.colors,
+            &self.list_state,
+            &self.smooth_scroll,
+            &self.pull_to_refresh,
+            self.smooth_scrolling,
+            self.is_mobile,
+            current_unix_timestamp(),
+            self.callbacks.clone(),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

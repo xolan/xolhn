@@ -1,30 +1,33 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::{ActionCallback, IdCallback, UrlCallback, comment_tree};
 
 use gpui::{
-    AnyElement, App, FontWeight, InteractiveElement as _, IntoElement as _, ListState,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div, list,
-    prelude::FluentBuilder as _, px, relative, rems,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ListAlignment,
+    ListOffset, ListState, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, list, prelude::FluentBuilder as _,
+    px, relative, rems,
 };
 use gpui_kit::component::{
-    IconName, Sizable as _,
+    ActiveTheme as _, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     scroll::ScrollableElement as _,
     v_flex,
 };
-use xolhn_core::html::ContentBlock;
-use xolhn_core::model::{CommentSort, Story, StoryThread};
+use xolhn_core::model::{CommentSort, Story, StoryThread, current_unix_timestamp};
 use xolhn_core::settings::AppSettings;
 
 use crate::pull_to_refresh::{PullToRefreshState, PullToRefreshTarget, pull_to_refresh};
 use crate::smooth_scroll::{SmoothScrollState, SmoothScrollTarget, smooth_scroll};
-use crate::state::{LoadState, VisibleCommentRow};
+use crate::state::{LoadState, PreparedBlock, VisibleCommentRow};
 use crate::theme_bridge::UiColors;
 
 /// Number of non-comment header items prepended to the virtualized reader [`gpui::list`].
 pub const READER_HEADER_ITEM_COUNT: usize = 1;
+
+const READER_ITEM_HEIGHT_HINT_PX: f32 = 110.0;
 
 /// Returns the total item count for the virtualized reader [`gpui::list`].
 pub fn reader_list_item_count(
@@ -46,8 +49,9 @@ pub fn reader_list_item_count(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ReaderStatusSnapshot {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ReaderStatusSnapshot {
+    #[default]
     Idle,
     Loading,
     Loaded,
@@ -55,13 +59,17 @@ enum ReaderStatusSnapshot {
 }
 
 impl ReaderStatusSnapshot {
-    fn from_load_state(state: &LoadState<StoryThread>) -> Self {
+    pub fn from_load_state(state: &LoadState<StoryThread>) -> Self {
         match state {
             LoadState::Idle => Self::Idle,
             LoadState::Loading => Self::Loading,
             LoadState::Loaded(_) => Self::Loaded,
             LoadState::Error(err) => Self::Error(err.clone()),
         }
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
     }
 
     fn error(&self) -> Option<&str> {
@@ -94,70 +102,212 @@ pub struct ReaderCallbacks {
     pub on_next_root: Option<ActionCallback>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_reader_pane(
+/// Snapshot of display state pushed from `XolhnApp` into [`ReaderPaneView`] whenever thread
+/// data, collapse/sort state, theme, settings, or viewport layout changes.
+pub struct ReaderPaneState {
+    pub story: Option<Arc<Story>>,
+    pub status: ReaderStatusSnapshot,
+    pub is_job: bool,
+    pub selftext_blocks: Arc<Vec<PreparedBlock>>,
+    pub visible_comments: Arc<Vec<VisibleCommentRow>>,
+    pub toolbar: ReaderToolbarState,
+    pub colors: UiColors,
+    pub settings: AppSettings,
+    pub is_mobile: bool,
+}
+
+/// Isolated GPUI view entity for the story reader & virtualized comment tree.
+///
+/// Owning `ListState` inside its own entity ensures scroll notifications only re-render
+/// the reader pane while sibling cached panes (feed / search) replay from GPUI's view cache.
+pub struct ReaderPaneView {
     story: Option<Arc<Story>>,
-    thread_state: &LoadState<StoryThread>,
-    selftext_blocks: Arc<Vec<ContentBlock>>,
+    status: ReaderStatusSnapshot,
+    is_job: bool,
+    selftext_blocks: Arc<Vec<PreparedBlock>>,
     visible_comments: Arc<Vec<VisibleCommentRow>>,
-    toolbar: &ReaderToolbarState,
-    colors: &UiColors,
-    settings: &AppSettings,
-    list_state: &ListState,
-    smooth_scroll_state: &SmoothScrollState,
-    pull_to_refresh_state: &PullToRefreshState,
+    toolbar: ReaderToolbarState,
+    colors: UiColors,
+    settings: AppSettings,
     is_mobile: bool,
-    now_unix: i64,
     callbacks: ReaderCallbacks,
-) -> AnyElement {
-    let active_story = story.or_else(|| {
-        thread_state
-            .data()
-            .map(|thread| Arc::new(thread.story.clone()))
-    });
-    let Some(story) = active_story else {
-        return render_empty_prompt(colors, settings);
-    };
+    list_state: ListState,
+    smooth_scroll: SmoothScrollState,
+    pull_to_refresh: PullToRefreshState,
+}
 
-    let status = ReaderStatusSnapshot::from_load_state(thread_state);
-    let is_job = is_job_story(&story, thread_state);
-    let total_comments = resolved_comment_count(&story, toolbar);
+impl ReaderPaneView {
+    pub fn new(
+        callbacks: ReaderCallbacks,
+        colors: UiColors,
+        settings: AppSettings,
+        is_mobile: bool,
+    ) -> Self {
+        Self {
+            story: None,
+            status: ReaderStatusSnapshot::Idle,
+            is_job: false,
+            selftext_blocks: Arc::new(Vec::new()),
+            visible_comments: Arc::new(Vec::new()),
+            toolbar: ReaderToolbarState::default(),
+            colors,
+            settings,
+            is_mobile,
+            callbacks,
+            // Zero overdraw avoids measuring off-screen comments that are immediately evicted
+            // by GPUI's 1-frame LineLayoutCache and then shaped a second time on scroll-in.
+            list_state: ListState::new(0, ListAlignment::Top, px(0.)),
+            smooth_scroll: SmoothScrollState::new(),
+            pull_to_refresh: PullToRefreshState::new(),
+        }
+    }
 
-    if is_mobile {
-        render_mobile_reader(
-            story,
-            status,
-            visible_comments,
-            *toolbar,
-            selftext_blocks,
-            is_job,
-            total_comments,
-            *colors,
-            settings.clone(),
-            list_state,
-            smooth_scroll_state,
-            pull_to_refresh_state,
-            now_unix,
-            callbacks,
-        )
-    } else {
-        render_desktop_reader(
-            story,
-            status,
-            visible_comments,
-            *toolbar,
-            selftext_blocks,
-            is_job,
-            total_comments,
-            *colors,
-            settings.clone(),
-            list_state,
-            smooth_scroll_state,
-            pull_to_refresh_state,
-            now_unix,
-            callbacks,
+    pub fn list_state(&self) -> &ListState {
+        &self.list_state
+    }
+
+    pub fn expected_item_count(&self) -> usize {
+        reader_list_item_count(
+            self.story.is_some(),
+            self.visible_comments.len(),
+            self.status.is_error(),
+            self.is_mobile,
         )
     }
+
+    pub fn sync_state(&mut self, next: ReaderPaneState, cx: &mut Context<Self>) {
+        self.story = next.story;
+        self.status = next.status;
+        self.is_job = next.is_job;
+        self.selftext_blocks = next.selftext_blocks;
+        self.visible_comments = next.visible_comments;
+        self.toolbar = next.toolbar;
+        self.colors = next.colors;
+        self.settings = next.settings;
+        self.is_mobile = next.is_mobile;
+        cx.notify();
+    }
+
+    pub fn reset_list(&self) {
+        self.list_state
+            .reset_with_uniform_height(self.expected_item_count(), px(READER_ITEM_HEIGHT_HINT_PX));
+    }
+
+    pub fn splice_comments(
+        &self,
+        old_range: Range<usize>,
+        new_count: usize,
+        expected_before: usize,
+    ) {
+        if self.list_state.item_count() == expected_before && old_range.end <= expected_before {
+            self.list_state.splice(old_range, new_count);
+        } else {
+            self.reset_list();
+        }
+    }
+
+    pub fn remeasure(&self) {
+        self.list_state.remeasure();
+    }
+
+    pub fn cancel_smooth_scroll(&self) {
+        self.smooth_scroll.cancel();
+    }
+
+    pub fn reset_pull_to_refresh(&self) {
+        self.pull_to_refresh.reset();
+    }
+
+    pub fn scroll_to_item(&self, item_ix: usize, cx: &mut Context<Self>) {
+        self.smooth_scroll.cancel();
+        self.list_state.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+}
+
+impl Render for ReaderPaneView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let expected = self.expected_item_count();
+        if self.list_state.item_count() != expected {
+            self.list_state
+                .reset_with_uniform_height(expected, px(READER_ITEM_HEIGHT_HINT_PX));
+        }
+
+        let Some(story) = self.story.clone() else {
+            return render_empty_prompt(&self.colors, &self.settings);
+        };
+
+        let ui_font = self
+            .settings
+            .ui_font_family
+            .as_deref()
+            .map(|font| SharedString::from(font.to_string()));
+        let mono_font = self
+            .settings
+            .mono_font_family
+            .as_deref()
+            .map(|font| SharedString::from(font.to_string()))
+            .unwrap_or_else(|| cx.theme().mono_font_family.clone());
+        let line_height_mult = self.settings.line_height_density.multiplier();
+        let a11y_active = window.is_a11y_active();
+        let now_unix = current_unix_timestamp();
+        let total_comments = resolved_comment_count(&story, &self.toolbar);
+
+        if self.is_mobile {
+            render_mobile_reader(
+                story,
+                self.status.clone(),
+                Arc::clone(&self.visible_comments),
+                self.toolbar,
+                Arc::clone(&self.selftext_blocks),
+                self.is_job,
+                total_comments,
+                self.colors,
+                line_height_mult,
+                ui_font,
+                mono_font,
+                self.settings.smooth_scrolling,
+                a11y_active,
+                &self.list_state,
+                &self.smooth_scroll,
+                &self.pull_to_refresh,
+                now_unix,
+                self.callbacks.clone(),
+            )
+        } else {
+            render_desktop_reader(
+                story,
+                self.status.clone(),
+                Arc::clone(&self.visible_comments),
+                self.toolbar,
+                Arc::clone(&self.selftext_blocks),
+                self.is_job,
+                total_comments,
+                self.colors,
+                line_height_mult,
+                ui_font,
+                mono_font,
+                self.settings.smooth_scrolling,
+                a11y_active,
+                &self.list_state,
+                &self.smooth_scroll,
+                &self.pull_to_refresh,
+                now_unix,
+                self.callbacks.clone(),
+            )
+        }
+    }
+}
+
+/// Resolves whether a story or its loaded thread represents a Hacker News job posting.
+pub fn is_job_story(story: &Story, thread_state: &LoadState<StoryThread>) -> bool {
+    story.tags.iter().any(|tag| tag == "job")
+        || thread_state
+            .data()
+            .is_some_and(|t| t.story.tags.iter().any(|tag| tag == "job"))
 }
 
 fn render_empty_prompt(colors: &UiColors, settings: &AppSettings) -> AnyElement {
@@ -187,13 +337,15 @@ fn render_empty_prompt(colors: &UiColors, settings: &AppSettings) -> AnyElement 
 fn render_mobile_header_card(
     story: &Story,
     toolbar: &ReaderToolbarState,
-    selftext_blocks: &[ContentBlock],
+    selftext_blocks: &[PreparedBlock],
     total_comments: usize,
     colors: &UiColors,
-    settings: &AppSettings,
+    line_height_mult: f32,
+    ui_font: Option<&SharedString>,
+    mono_font: &SharedString,
+    a11y_active: bool,
     now_unix: i64,
     callbacks: &ReaderCallbacks,
-    cx: &App,
 ) -> AnyElement {
     let domain = story.display_domain();
     let effective_url = story.effective_url();
@@ -216,9 +368,7 @@ fn render_mobile_header_card(
         .cursor_pointer()
         .text_size(rems(0.8))
         .text_color(colors.link)
-        .when_some(settings.mono_font_family.clone(), |this, font| {
-            this.font_family(font)
-        })
+        .font_family(mono_font.clone())
         .on_click(move |_, window, cx| {
             (on_open_banner)(effective_url.clone(), window, cx);
         })
@@ -301,12 +451,15 @@ fn render_mobile_header_card(
                     .border_color(colors.border)
                     .rounded(px(6.))
                     .text_color(colors.text)
-                    .child(comment_tree::render_html_blocks(
-                        format!("mobile-story-selftext-{}", story.id),
+                    .child(comment_tree::render_prepared_blocks(
+                        "mobile-selftext-blk",
+                        story.id,
                         selftext_blocks,
                         colors,
-                        settings,
-                        cx,
+                        line_height_mult,
+                        ui_font,
+                        mono_font,
+                        a11y_active,
                     )),
             )
         })
@@ -329,11 +482,15 @@ fn render_mobile_reader(
     status: ReaderStatusSnapshot,
     visible_comments: Arc<Vec<VisibleCommentRow>>,
     toolbar: ReaderToolbarState,
-    selftext_blocks: Arc<Vec<ContentBlock>>,
+    selftext_blocks: Arc<Vec<PreparedBlock>>,
     is_job: bool,
     total_comments: usize,
     colors: UiColors,
-    settings: AppSettings,
+    line_height_mult: f32,
+    ui_font: Option<SharedString>,
+    mono_font: SharedString,
+    smooth_scrolling: bool,
+    a11y_active: bool,
     list_state: &ListState,
     smooth_scroll_state: &SmoothScrollState,
     pull_to_refresh_state: &PullToRefreshState,
@@ -399,10 +556,10 @@ fn render_mobile_reader(
     let has_comments = !visible_comments.is_empty();
     let on_next_root = callbacks.on_next_root.clone();
     let visible_len = visible_comments.len();
-    let settings_for_list = settings.clone();
     let on_pull_refresh = callbacks.on_refresh.clone();
+    let ui_font_for_list = ui_font.clone();
 
-    let list_el = list(list_state.clone(), move |ix, _window, cx| {
+    let list_el = list(list_state.clone(), move |ix, _window, _cx| {
         if ix == 0 {
             return render_mobile_header_card(
                 &story,
@@ -410,10 +567,12 @@ fn render_mobile_reader(
                 &selftext_blocks,
                 total_comments,
                 &colors,
-                &settings_for_list,
+                line_height_mult,
+                ui_font_for_list.as_ref(),
+                &mono_font,
+                a11y_active,
                 now_unix,
                 &callbacks,
-                cx,
             );
         }
         if visible_len == 0 {
@@ -440,11 +599,13 @@ fn render_mobile_reader(
                 .child(comment_tree::render_comment_row(
                     &visible_comments[comment_ix],
                     &colors,
-                    &settings_for_list,
+                    line_height_mult,
+                    ui_font_for_list.as_ref(),
+                    &mono_font,
                     now_unix,
                     true,
+                    a11y_active,
                     callbacks.on_toggle_comment.clone(),
-                    cx,
                 ))
                 .into_any_element();
         }
@@ -478,7 +639,7 @@ fn render_mobile_reader(
         list_el,
         SmoothScrollTarget::List(list_state.clone()),
         smooth_scroll_state,
-        settings.smooth_scrolling,
+        smooth_scrolling,
     );
 
     let pull_list = pull_to_refresh(
@@ -522,9 +683,7 @@ fn render_mobile_reader(
         .min_h_0()
         .bg(colors.surface)
         .text_color(colors.text)
-        .when_some(settings.ui_font_family.clone(), |this, font| {
-            this.font_family(font)
-        })
+        .when_some(ui_font, |this, font| this.font_family(font))
         .child(top_bar)
         .child(body)
         .into_any_element()
@@ -534,13 +693,15 @@ fn render_mobile_reader(
 fn render_desktop_header_and_toolbar(
     story: &Story,
     toolbar: &ReaderToolbarState,
-    selftext_blocks: &[ContentBlock],
+    selftext_blocks: &[PreparedBlock],
     total_comments: usize,
     colors: &UiColors,
-    settings: &AppSettings,
+    line_height_mult: f32,
+    ui_font: Option<&SharedString>,
+    mono_font: &SharedString,
+    a11y_active: bool,
     now_unix: i64,
     callbacks: &ReaderCallbacks,
-    cx: &App,
 ) -> AnyElement {
     let effective_url = story.effective_url();
     let on_open_link = callbacks.on_open_url.clone();
@@ -562,9 +723,7 @@ fn render_desktop_header_and_toolbar(
         .rounded(px(4.))
         .text_size(rems(0.76))
         .text_color(colors.link)
-        .when_some(settings.mono_font_family.clone(), |this, font| {
-            this.font_family(font)
-        })
+        .font_family(mono_font.clone())
         .child(story.display_domain());
 
     let hn_thread_url = format!("https://news.ycombinator.com/item?id={}", story.id);
@@ -639,12 +798,15 @@ fn render_desktop_header_and_toolbar(
                     .border_color(colors.border)
                     .rounded(px(6.))
                     .text_color(colors.text)
-                    .child(comment_tree::render_html_blocks(
-                        format!("desktop-story-selftext-{}", story.id),
+                    .child(comment_tree::render_prepared_blocks(
+                        "desktop-selftext-blk",
+                        story.id,
                         selftext_blocks,
                         colors,
-                        settings,
-                        cx,
+                        line_height_mult,
+                        ui_font,
+                        mono_font,
+                        a11y_active,
                     )),
             )
         });
@@ -722,11 +884,15 @@ fn render_desktop_reader(
     status: ReaderStatusSnapshot,
     visible_comments: Arc<Vec<VisibleCommentRow>>,
     toolbar: ReaderToolbarState,
-    selftext_blocks: Arc<Vec<ContentBlock>>,
+    selftext_blocks: Arc<Vec<PreparedBlock>>,
     is_job: bool,
     total_comments: usize,
     colors: UiColors,
-    settings: AppSettings,
+    line_height_mult: f32,
+    ui_font: Option<SharedString>,
+    mono_font: SharedString,
+    smooth_scrolling: bool,
+    a11y_active: bool,
     list_state: &ListState,
     smooth_scroll_state: &SmoothScrollState,
     pull_to_refresh_state: &PullToRefreshState,
@@ -734,10 +900,10 @@ fn render_desktop_reader(
     callbacks: ReaderCallbacks,
 ) -> AnyElement {
     let visible_len = visible_comments.len();
-    let settings_for_list = settings.clone();
     let on_pull_refresh = callbacks.on_refresh.clone();
+    let ui_font_for_list = ui_font.clone();
 
-    let list_el = list(list_state.clone(), move |ix, _window, cx| {
+    let list_el = list(list_state.clone(), move |ix, _window, _cx| {
         if ix == 0 {
             return render_desktop_header_and_toolbar(
                 &story,
@@ -745,10 +911,12 @@ fn render_desktop_reader(
                 &selftext_blocks,
                 total_comments,
                 &colors,
-                &settings_for_list,
+                line_height_mult,
+                ui_font_for_list.as_ref(),
+                &mono_font,
+                a11y_active,
                 now_unix,
                 &callbacks,
-                cx,
             );
         }
         if visible_len == 0 {
@@ -775,11 +943,13 @@ fn render_desktop_reader(
                 .child(comment_tree::render_comment_row(
                     &visible_comments[comment_ix],
                     &colors,
-                    &settings_for_list,
+                    line_height_mult,
+                    ui_font_for_list.as_ref(),
+                    &mono_font,
                     now_unix,
                     false,
+                    a11y_active,
                     callbacks.on_toggle_comment.clone(),
-                    cx,
                 ))
                 .into_any_element();
         }
@@ -806,7 +976,7 @@ fn render_desktop_reader(
         list_el,
         SmoothScrollTarget::List(list_state.clone()),
         smooth_scroll_state,
-        settings.smooth_scrolling,
+        smooth_scrolling,
     );
 
     let pull_list = pull_to_refresh(
@@ -828,9 +998,7 @@ fn render_desktop_reader(
         .overflow_hidden()
         .bg(colors.surface)
         .text_color(colors.text)
-        .when_some(settings.ui_font_family.clone(), |this, font| {
-            this.font_family(font)
-        })
+        .when_some(ui_font, |this, font| this.font_family(font))
         .child(pull_list)
         .vertical_scrollbar(list_state)
         .into_any_element()
@@ -902,13 +1070,6 @@ fn render_error_notice(
                 }),
         )
         .into_any_element()
-}
-
-fn is_job_story(story: &Story, thread_state: &LoadState<StoryThread>) -> bool {
-    story.tags.iter().any(|tag| tag == "job")
-        || thread_state
-            .data()
-            .is_some_and(|t| t.story.tags.iter().any(|tag| tag == "job"))
 }
 
 const fn empty_comments_message(is_job: bool) -> &'static str {

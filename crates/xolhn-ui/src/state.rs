@@ -3,7 +3,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use xolhn_core::html::{ContentBlock, parse_hn_html, plain_text_excerpt};
+use gpui::SharedString;
+use xolhn_core::html::{ContentBlock, TextSpan, parse_hn_html, plain_text_excerpt};
 use xolhn_core::model::{Comment, CommentSort, SearchHit, StoryThread, format_relative_time};
 use xolhn_core::theme::ThemePalette;
 
@@ -142,12 +143,138 @@ impl MobileTab {
     }
 }
 
+/// Theme-independent styling flags for a precomputed text run inside a comment or selftext paragraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PreparedSpanStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub is_link: bool,
+}
+
+impl PreparedSpanStyle {
+    pub const fn is_plain(self) -> bool {
+        !self.bold && !self.italic && !self.code && !self.is_link
+    }
+}
+
+/// Byte range paired with precomputed inline style flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedStyledRun {
+    pub range: Range<usize>,
+    pub style: PreparedSpanStyle,
+}
+
+/// Precomputed paragraph/quote text ready for zero-concatenation rendering per frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedParagraph {
+    pub text: SharedString,
+    pub styled_runs: Arc<[PreparedStyledRun]>,
+    pub link_ranges: Arc<[Range<usize>]>,
+    pub link_urls: Arc<[String]>,
+}
+
+impl PreparedParagraph {
+    /// Concatenates non-empty spans once and records UTF-8 highlight and link ranges.
+    pub fn from_spans(spans: &[TextSpan]) -> Option<Self> {
+        let mut full_text = String::new();
+        let mut styled_runs = Vec::new();
+        let mut link_ranges = Vec::new();
+        let mut link_urls = Vec::new();
+
+        for span in spans {
+            if span.text.is_empty() {
+                continue;
+            }
+            let start = full_text.len();
+            full_text.push_str(&span.text);
+            let end = full_text.len();
+
+            if start < end && full_text.is_char_boundary(start) && full_text.is_char_boundary(end) {
+                let is_link = span.link.is_some();
+                if let Some(url) = &span.link {
+                    link_ranges.push(start..end);
+                    link_urls.push(url.clone());
+                }
+
+                let style = PreparedSpanStyle {
+                    bold: span.bold,
+                    italic: span.italic,
+                    code: span.code,
+                    is_link,
+                };
+                if !style.is_plain() {
+                    styled_runs.push(PreparedStyledRun {
+                        range: start..end,
+                        style,
+                    });
+                }
+            }
+        }
+
+        if full_text.is_empty() {
+            return None;
+        }
+
+        Some(Self {
+            text: SharedString::from(full_text),
+            styled_runs: Arc::from(styled_runs),
+            link_ranges: Arc::from(link_ranges),
+            link_urls: Arc::from(link_urls),
+        })
+    }
+
+    pub fn has_links(&self) -> bool {
+        !self.link_ranges.is_empty()
+    }
+
+    pub fn has_styles(&self) -> bool {
+        !self.styled_runs.is_empty()
+    }
+}
+
+/// Render-ready HTML content block with precomputed `SharedString` text and inline span metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedBlock {
+    Paragraph(PreparedParagraph),
+    Quote(PreparedParagraph),
+    CodeBlock(SharedString),
+}
+
+/// Converts parsed [`ContentBlock`] items into render-ready [`PreparedBlock`]s, filtering empty blocks.
+pub fn prepare_content_blocks(blocks: &[ContentBlock]) -> Vec<PreparedBlock> {
+    let mut prepared = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            ContentBlock::Paragraph(spans) => {
+                if let Some(para) = PreparedParagraph::from_spans(spans) {
+                    prepared.push(PreparedBlock::Paragraph(para));
+                }
+            }
+            ContentBlock::Quote(spans) => {
+                if let Some(para) = PreparedParagraph::from_spans(spans) {
+                    prepared.push(PreparedBlock::Quote(para));
+                }
+            }
+            ContentBlock::CodeBlock(code) => {
+                prepared.push(PreparedBlock::CodeBlock(SharedString::from(code.clone())));
+            }
+        }
+    }
+    prepared
+}
+
+/// Parses HN HTML and converts it into shared render-ready [`PreparedBlock`] items.
+pub fn parse_prepared_blocks(raw_html: &str) -> Arc<Vec<PreparedBlock>> {
+    let blocks = parse_hn_html(raw_html);
+    Arc::new(prepare_content_blocks(&blocks))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleCommentRow {
     pub id: u64,
-    pub author: Option<String>,
-    pub text_html: String,
-    pub blocks: Arc<Vec<ContentBlock>>,
+    pub author: Option<SharedString>,
+    pub blocks: Arc<Vec<PreparedBlock>>,
     pub created_at_i: i64,
     pub depth: usize,
     pub is_collapsed: bool,
@@ -155,6 +282,8 @@ pub struct VisibleCommentRow {
     pub is_op: bool,
     pub root_index: usize,
     pub has_children: bool,
+    pub collapse_indicator: SharedString,
+    pub toggle_aria_label: SharedString,
 }
 
 impl VisibleCommentRow {
@@ -172,7 +301,7 @@ impl VisibleCommentRow {
             root_index,
             is_collapsed,
             comment.subtree_count(),
-            Arc::new(parse_hn_html(&comment.text_html)),
+            parse_prepared_blocks(&comment.text_html),
         )
     }
 
@@ -183,12 +312,28 @@ impl VisibleCommentRow {
         root_index: usize,
         is_collapsed: bool,
         subtree_count: usize,
-        blocks: Arc<Vec<ContentBlock>>,
+        blocks: Arc<Vec<PreparedBlock>>,
     ) -> Self {
+        let author = comment
+            .author
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|a| SharedString::from(a.to_string()));
+        let author_label = author.as_deref().unwrap_or("[deleted]");
+        let collapse_indicator = if is_collapsed {
+            SharedString::from(format!("[+{subtree_count}]"))
+        } else {
+            SharedString::new_static("[-]")
+        };
+        let toggle_aria_label = if is_collapsed {
+            SharedString::from(format!("Expand comment by {author_label}"))
+        } else {
+            SharedString::from(format!("Collapse comment by {author_label}"))
+        };
+
         Self {
             id: comment.id,
-            author: comment.author.clone(),
-            text_html: comment.text_html.clone(),
+            author,
             blocks,
             created_at_i: comment.created_at_i,
             depth,
@@ -197,6 +342,8 @@ impl VisibleCommentRow {
             is_op: comment.is_op(story_author),
             root_index,
             has_children: !comment.children.is_empty(),
+            collapse_indicator,
+            toggle_aria_label,
         }
     }
 
@@ -205,13 +352,13 @@ impl VisibleCommentRow {
     }
 }
 
-/// Parses optional story self-text HTML once into shared [`ContentBlock`]s.
-pub fn parse_selftext_blocks(text_html: Option<&str>) -> Arc<Vec<ContentBlock>> {
+/// Parses optional story self-text HTML once into shared render-ready [`PreparedBlock`]s.
+pub fn parse_selftext_blocks(text_html: Option<&str>) -> Arc<Vec<PreparedBlock>> {
     let raw = text_html.unwrap_or("").trim();
     if raw.is_empty() {
         Arc::new(Vec::new())
     } else {
-        Arc::new(parse_hn_html(raw))
+        parse_prepared_blocks(raw)
     }
 }
 
@@ -219,8 +366,8 @@ pub fn parse_selftext_blocks(text_html: Option<&str>) -> Arc<Vec<ContentBlock>> 
 #[derive(Debug, Clone)]
 pub struct PreparedThread {
     pub thread: StoryThread,
-    pub selftext_blocks: Arc<Vec<ContentBlock>>,
-    pub comment_blocks: HashMap<u64, Arc<Vec<ContentBlock>>>,
+    pub selftext_blocks: Arc<Vec<PreparedBlock>>,
+    pub comment_blocks: HashMap<u64, Arc<Vec<PreparedBlock>>>,
     pub subtree_counts: HashMap<u64, usize>,
     pub all_comment_ids: Arc<Vec<u64>>,
     pub loaded_comment_count: usize,
@@ -272,12 +419,12 @@ impl PreparedThread {
 
 fn prepare_comment_nodes(
     comment: &Comment,
-    comment_blocks: &mut HashMap<u64, Arc<Vec<ContentBlock>>>,
+    comment_blocks: &mut HashMap<u64, Arc<Vec<PreparedBlock>>>,
     subtree_counts: &mut HashMap<u64, usize>,
     all_comment_ids: &mut Vec<u64>,
 ) -> usize {
     all_comment_ids.push(comment.id);
-    comment_blocks.insert(comment.id, Arc::new(parse_hn_html(&comment.text_html)));
+    comment_blocks.insert(comment.id, parse_prepared_blocks(&comment.text_html));
 
     let mut count = 1usize;
     for child in &comment.children {
@@ -352,7 +499,7 @@ pub fn flatten_comments_prepared(
     story_author: &str,
     sort: CommentSort,
     collapsed: &HashSet<u64>,
-    comment_blocks: &HashMap<u64, Arc<Vec<ContentBlock>>>,
+    comment_blocks: &HashMap<u64, Arc<Vec<PreparedBlock>>>,
     subtree_counts: &HashMap<u64, usize>,
 ) -> Vec<VisibleCommentRow> {
     let mut roots: Vec<&Comment> = comments.iter().collect();
@@ -383,7 +530,7 @@ fn flatten_comment_node_prepared(
     depth: usize,
     root_index: usize,
     collapsed: &HashSet<u64>,
-    comment_blocks: &HashMap<u64, Arc<Vec<ContentBlock>>>,
+    comment_blocks: &HashMap<u64, Arc<Vec<PreparedBlock>>>,
     subtree_counts: &HashMap<u64, usize>,
     out: &mut Vec<VisibleCommentRow>,
 ) {
@@ -391,7 +538,7 @@ fn flatten_comment_node_prepared(
     let blocks = comment_blocks
         .get(&comment.id)
         .cloned()
-        .unwrap_or_else(|| Arc::new(parse_hn_html(&comment.text_html)));
+        .unwrap_or_else(|| parse_prepared_blocks(&comment.text_html));
     let subtree_count = subtree_counts
         .get(&comment.id)
         .copied()
@@ -903,6 +1050,82 @@ mod tests {
                 left: 12.0,
                 right: 8.0,
             }
+        );
+    }
+
+    #[test]
+    fn prepared_paragraph_precomputes_utf8_runs_links_and_plain_fast_path() {
+        let plain_spans = vec![
+            TextSpan {
+                text: "Just plain text".to_string(),
+                italic: false,
+                bold: false,
+                code: false,
+                link: None,
+            },
+            TextSpan {
+                text: String::new(),
+                italic: true,
+                bold: false,
+                code: false,
+                link: None,
+            },
+        ];
+        let plain = PreparedParagraph::from_spans(&plain_spans).expect("non-empty paragraph");
+        assert_eq!(plain.text.as_ref(), "Just plain text");
+        assert!(!plain.has_styles());
+        assert!(!plain.has_links());
+
+        let rich_spans = vec![
+            TextSpan {
+                text: "Hello 🌍 ".to_string(),
+                italic: false,
+                bold: false,
+                code: false,
+                link: None,
+            },
+            TextSpan {
+                text: "bold-link".to_string(),
+                italic: false,
+                bold: true,
+                code: false,
+                link: Some("https://news.ycombinator.com".to_string()),
+            },
+            TextSpan {
+                text: " and ".to_string(),
+                italic: false,
+                bold: false,
+                code: false,
+                link: None,
+            },
+            TextSpan {
+                text: "code()".to_string(),
+                italic: true,
+                bold: false,
+                code: true,
+                link: None,
+            },
+        ];
+        let rich = PreparedParagraph::from_spans(&rich_spans).expect("rich paragraph");
+        assert_eq!(rich.text.as_ref(), "Hello 🌍 bold-link and code()");
+        assert!(rich.has_styles());
+        assert!(rich.has_links());
+        assert_eq!(rich.styled_runs.len(), 2);
+        assert_eq!(rich.link_ranges.len(), 1);
+        assert_eq!(rich.link_urls.as_ref(), &["https://news.ycombinator.com"]);
+        assert_eq!(&rich.text[rich.link_ranges[0].clone()], "bold-link");
+        assert_eq!(&rich.text[rich.styled_runs[1].range.clone()], "code()");
+
+        // Empty-only spans produce None so empty blocks are filtered upfront.
+        assert_eq!(
+            PreparedParagraph::from_spans(&[TextSpan {
+                text: String::new(),
+                italic: false,
+                bold: false,
+                code: false,
+                link: None,
+            }]),
+            None
         );
     }
 }

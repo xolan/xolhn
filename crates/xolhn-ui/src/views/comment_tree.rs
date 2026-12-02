@@ -1,91 +1,125 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::IdCallback;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ElementId, FontStyle, FontWeight, HighlightStyle, InteractiveText, Role,
-    StyledText, UnderlineStyle, div, px, relative, rems,
+    AnyElement, FontStyle, FontWeight, HighlightStyle, InteractiveText, Role, SharedString,
+    StyledText, Text, UnderlineStyle, div, px, relative, rems,
 };
-use gpui_kit::component::{ActiveTheme as _, v_flex};
-use xolhn_core::html::{ContentBlock, TextSpan, sanitize_url};
-use xolhn_core::settings::AppSettings;
+use gpui_kit::component::v_flex;
+use xolhn_core::html::sanitize_url;
 
-use crate::state::VisibleCommentRow;
+use crate::state::{PreparedBlock, PreparedParagraph, PreparedStyledRun, VisibleCommentRow};
 use crate::theme_bridge::UiColors;
 
-struct SpanHighlights {
-    full_text: String,
-    highlights: Vec<(Range<usize>, HighlightStyle)>,
-    link_ranges: Vec<Range<usize>>,
-    link_urls: Vec<String>,
-}
-
-fn build_span_highlights(spans: &[TextSpan], colors: &UiColors) -> SpanHighlights {
-    let mut full_text = String::new();
-    let mut highlights = Vec::new();
-    let mut link_ranges = Vec::new();
-    let mut link_urls = Vec::new();
-
-    for span in spans {
-        if span.text.is_empty() {
-            continue;
-        }
-        let start = full_text.len();
-        full_text.push_str(&span.text);
-        let end = full_text.len();
-
-        if start < end && full_text.is_char_boundary(start) && full_text.is_char_boundary(end) {
-            let mut style = HighlightStyle::default();
-            if span.bold {
-                style.font_weight = Some(FontWeight::BOLD);
-            }
-            if span.italic {
-                style.font_style = Some(FontStyle::Italic);
-            }
-            if span.code {
-                style.background_color = Some(colors.code_bg);
-            }
-            if let Some(url) = &span.link {
-                style.color = Some(colors.link);
-                style.underline = Some(UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(colors.link),
-                    wavy: false,
-                });
-                link_ranges.push(start..end);
-                link_urls.push(url.clone());
-            }
-
-            if style != HighlightStyle::default() {
-                highlights.push((start..end, style));
-            }
-        }
-    }
-
-    SpanHighlights {
-        full_text,
-        highlights,
-        link_ranges,
-        link_urls,
-    }
-}
-
-/// Renders parsed Hacker News HTML [`ContentBlock`] items into a styled GPUI element tree.
-pub fn render_html_blocks(
-    id_prefix: impl Into<String>,
-    blocks: &[ContentBlock],
+fn build_highlight_styles(
+    styled_runs: &[PreparedStyledRun],
     colors: &UiColors,
-    settings: &AppSettings,
-    cx: &App,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut highlights = Vec::with_capacity(styled_runs.len());
+    for run in styled_runs {
+        let mut style = HighlightStyle::default();
+        if run.style.bold {
+            style.font_weight = Some(FontWeight::BOLD);
+        }
+        if run.style.italic {
+            style.font_style = Some(FontStyle::Italic);
+        }
+        if run.style.code {
+            style.background_color = Some(colors.code_bg);
+        }
+        if run.style.is_link {
+            style.color = Some(colors.link);
+            style.underline = Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(colors.link),
+                wavy: false,
+            });
+        }
+        highlights.push((run.range.clone(), style));
+    }
+    highlights
+}
+
+fn block_element_key(owner_id: u64, block_idx: usize) -> u64 {
+    owner_id
+        .wrapping_shl(16)
+        .wrapping_add((block_idx as u64) & 0xffff)
+}
+
+fn render_prepared_paragraph(
+    id_tag: &'static str,
+    block_key: u64,
+    para: &PreparedParagraph,
+    is_quote: bool,
+    colors: &UiColors,
+    a11y_active: bool,
 ) -> AnyElement {
-    let id_prefix = id_prefix.into();
-    let lh = relative(settings.line_height_density.multiplier());
-    let mono_font = settings
-        .mono_font_family
-        .as_deref()
-        .unwrap_or_else(|| cx.theme().mono_font_family.as_ref())
-        .to_string();
+    let mut wrapper = if is_quote {
+        div()
+            .w_full()
+            .border_l_2()
+            .border_color(colors.subtle)
+            .pl_2p5()
+            .py_0p5()
+            .text_color(colors.muted)
+    } else {
+        div().w_full()
+    };
+
+    if para.has_links() {
+        let highlights = build_highlight_styles(&para.styled_runs, colors);
+        let styled = StyledText::new(para.text.clone()).with_highlights(highlights);
+        let link_urls = Arc::clone(&para.link_urls);
+        let interactive = InteractiveText::new((id_tag, block_key), styled).on_click(
+            para.link_ranges.to_vec(),
+            move |range_ix, _window, cx| {
+                if let Some(url) = link_urls.get(range_ix).and_then(|u| sanitize_url(u)) {
+                    cx.open_url(&url);
+                }
+            },
+        );
+        wrapper = wrapper.child(interactive);
+        return wrapper.into_any_element();
+    }
+
+    if para.has_styles() {
+        let highlights = build_highlight_styles(&para.styled_runs, colors);
+        let styled = StyledText::new(para.text.clone()).with_highlights(highlights);
+        if a11y_active {
+            return wrapper
+                .id((id_tag, block_key))
+                .role(Role::Label)
+                .aria_label(para.text.clone())
+                .child(styled)
+                .into_any_element();
+        }
+        return wrapper.child(styled).into_any_element();
+    }
+
+    // Fast path for plain paragraphs with no links or inline styles: avoids StyledText,
+    // InteractiveText, hitboxes, element-state maps, and per-paragraph mouse-move handlers
+    // while keeping screen-reader label support when assistive tech is active.
+    wrapper
+        .child(Text::new((id_tag, block_key).into(), para.text.clone()))
+        .into_any_element()
+}
+
+/// Renders precomputed Hacker News HTML [`PreparedBlock`] items into a styled GPUI element tree.
+#[allow(clippy::too_many_arguments)]
+pub fn render_prepared_blocks(
+    id_tag: &'static str,
+    owner_id: u64,
+    blocks: &[PreparedBlock],
+    colors: &UiColors,
+    line_height_mult: f32,
+    ui_font: Option<&SharedString>,
+    mono_font: &SharedString,
+    a11y_active: bool,
+) -> AnyElement {
+    let lh = relative(line_height_mult);
 
     let mut container = v_flex()
         .w_full()
@@ -94,57 +128,33 @@ pub fn render_html_blocks(
         .text_size(rems(0.92))
         .line_height(lh);
 
-    if let Some(ui_font) = &settings.ui_font_family {
+    if let Some(ui_font) = ui_font {
         container = container.font_family(ui_font.clone());
     }
 
     for (idx, block) in blocks.iter().enumerate() {
         match block {
-            ContentBlock::Paragraph(spans) | ContentBlock::Quote(spans) => {
-                let is_quote = matches!(block, ContentBlock::Quote(_));
-                let SpanHighlights {
-                    full_text,
-                    highlights,
-                    link_ranges,
-                    link_urls,
-                } = build_span_highlights(spans, colors);
-
-                if full_text.is_empty() {
-                    continue;
-                }
-
-                let styled = StyledText::new(full_text).with_highlights(highlights);
-                let mut interactive = InteractiveText::new(
-                    ElementId::Name(format!("{id_prefix}-blk-{idx}").into()),
-                    styled,
-                );
-
-                if !link_ranges.is_empty() {
-                    interactive =
-                        interactive.on_click(link_ranges, move |range_ix, _window, cx| {
-                            if let Some(url) = link_urls.get(range_ix).and_then(|u| sanitize_url(u))
-                            {
-                                cx.open_url(&url);
-                            }
-                        });
-                }
-
-                if is_quote {
-                    container = container.child(
-                        div()
-                            .w_full()
-                            .border_l_2()
-                            .border_color(colors.subtle)
-                            .pl_2p5()
-                            .py_0p5()
-                            .text_color(colors.muted)
-                            .child(interactive),
-                    );
-                } else {
-                    container = container.child(div().w_full().child(interactive));
-                }
+            PreparedBlock::Paragraph(para) => {
+                container = container.child(render_prepared_paragraph(
+                    id_tag,
+                    block_element_key(owner_id, idx),
+                    para,
+                    false,
+                    colors,
+                    a11y_active,
+                ));
             }
-            ContentBlock::CodeBlock(code_text) => {
+            PreparedBlock::Quote(para) => {
+                container = container.child(render_prepared_paragraph(
+                    id_tag,
+                    block_element_key(owner_id, idx),
+                    para,
+                    true,
+                    colors,
+                    a11y_active,
+                ));
+            }
+            PreparedBlock::CodeBlock(code_text) => {
                 container = container.child(
                     div()
                         .w_full()
@@ -169,40 +179,27 @@ pub fn render_html_blocks(
 }
 
 /// Renders a single flattened comment row with depth rail, collapsible header, OP badge, and body.
+#[allow(clippy::too_many_arguments)]
 pub fn render_comment_row(
     row: &VisibleCommentRow,
     colors: &UiColors,
-    settings: &AppSettings,
+    line_height_mult: f32,
+    ui_font: Option<&SharedString>,
+    mono_font: &SharedString,
     now_unix: i64,
     is_mobile: bool,
+    a11y_active: bool,
     on_toggle: IdCallback,
-    cx: &App,
 ) -> AnyElement {
     let comment_id = row.id;
     let rail_color = colors.rails[(row.depth.saturating_sub(1)) % 4];
     let indent_px =
         px(((row.depth.saturating_sub(1)).min(7) as f32) * if is_mobile { 10.0 } else { 14.0 });
-    let mono_font = settings
-        .mono_font_family
-        .as_deref()
-        .unwrap_or_else(|| cx.theme().mono_font_family.as_ref())
-        .to_string();
-
-    let author_label = row
-        .author
-        .as_deref()
-        .filter(|a| !a.is_empty())
-        .unwrap_or("[deleted]");
-    let toggle_action = if row.is_collapsed {
-        format!("Expand comment by {author_label}")
-    } else {
-        format!("Collapse comment by {author_label}")
-    };
 
     let mut header = div()
         .id(("comment-head", row.id))
         .role(Role::Button)
-        .aria_label(toggle_action)
+        .aria_label(row.toggle_aria_label.clone())
         .aria_expanded(!row.is_collapsed)
         .w_full()
         .flex()
@@ -216,11 +213,11 @@ pub fn render_comment_row(
         header = header.min_h(px(32.));
     }
 
-    let author_el = match row.author.as_deref().filter(|a| !a.is_empty()) {
+    let author_el = match &row.author {
         Some(author) => div()
             .font_weight(FontWeight::BOLD)
             .text_color(colors.text)
-            .child(author.to_string()),
+            .child(author.clone()),
         None => div()
             .font_weight(FontWeight::BOLD)
             .text_color(colors.subtle)
@@ -247,17 +244,12 @@ pub fn render_comment_row(
         header = header.child(div().text_color(colors.muted).child(format!("· {time}")));
     }
 
-    let collapse_indicator = if row.is_collapsed {
-        format!("[+{}]", row.subtree_count)
-    } else {
-        "[-]".to_string()
-    };
     header = header.child(
         div()
             .ml_auto()
-            .font_family(mono_font)
+            .font_family(mono_font.clone())
             .text_color(colors.subtle)
-            .child(collapse_indicator),
+            .child(row.collapse_indicator.clone()),
     );
 
     header = header.on_click(move |_, window, cx| {
@@ -273,12 +265,15 @@ pub fn render_comment_row(
         .child(header);
 
     if !row.is_collapsed && !row.blocks.is_empty() {
-        card = card.child(render_html_blocks(
-            format!("comment-{}", row.id),
+        card = card.child(render_prepared_blocks(
+            "comment-blk",
+            row.id,
             &row.blocks,
             colors,
-            settings,
-            cx,
+            line_height_mult,
+            ui_font,
+            mono_font,
+            a11y_active,
         ));
     }
 
@@ -294,10 +289,11 @@ pub fn render_comment_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xolhn_core::html::TextSpan;
     use xolhn_core::theme::ThemeId;
 
     #[test]
-    fn span_highlights_track_utf8_ranges_and_links() {
+    fn highlight_styles_track_utf8_ranges_and_links() {
         let colors = UiColors::from(ThemeId::XolhnDark);
         let spans = vec![
             TextSpan {
@@ -330,22 +326,23 @@ mod tests {
             },
         ];
 
-        let built = build_span_highlights(&spans, &colors);
-        assert_eq!(built.full_text, "Hello 🌍 bold-link and code()");
-        assert_eq!(built.highlights.len(), 2);
-        assert_eq!(built.link_ranges.len(), 1);
-        assert_eq!(built.link_urls, vec!["https://news.ycombinator.com"]);
+        let para = PreparedParagraph::from_spans(&spans).expect("paragraph");
+        let highlights = build_highlight_styles(&para.styled_runs, &colors);
+        assert_eq!(para.text.as_ref(), "Hello 🌍 bold-link and code()");
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(para.link_ranges.len(), 1);
+        assert_eq!(para.link_urls.as_ref(), &["https://news.ycombinator.com"]);
 
-        let link_range = &built.link_ranges[0];
-        assert_eq!(&built.full_text[link_range.clone()], "bold-link");
-        assert_eq!(built.highlights[0].0, link_range.clone());
-        assert_eq!(built.highlights[0].1.font_weight, Some(FontWeight::BOLD));
-        assert_eq!(built.highlights[0].1.color, Some(colors.link));
-        assert!(built.highlights[0].1.underline.is_some());
+        let link_range = &para.link_ranges[0];
+        assert_eq!(&para.text[link_range.clone()], "bold-link");
+        assert_eq!(highlights[0].0, link_range.clone());
+        assert_eq!(highlights[0].1.font_weight, Some(FontWeight::BOLD));
+        assert_eq!(highlights[0].1.color, Some(colors.link));
+        assert!(highlights[0].1.underline.is_some());
 
-        let code_range = &built.highlights[1].0;
-        assert_eq!(&built.full_text[code_range.clone()], "code()");
-        assert_eq!(built.highlights[1].1.font_style, Some(FontStyle::Italic));
-        assert_eq!(built.highlights[1].1.background_color, Some(colors.code_bg));
+        let code_range = &highlights[1].0;
+        assert_eq!(&para.text[code_range.clone()], "code()");
+        assert_eq!(highlights[1].1.font_style, Some(FontStyle::Italic));
+        assert_eq!(highlights[1].1.background_color, Some(colors.code_bg));
     }
 }

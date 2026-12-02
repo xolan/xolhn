@@ -7,23 +7,21 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ListAlignment, ListOffset,
-    ListState, MouseButton, ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    WeakEntity, Window, div, list, px, rems, transparent_black,
+    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _,
+    Pixels, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    div, px, rems, transparent_black,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use xolhn_core::api::AlgoliaClient;
 use xolhn_core::cache::{CacheConfig, CacheStore, CachedHnApi};
-use xolhn_core::html::{ContentBlock, sanitize_url};
+use xolhn_core::html::sanitize_url;
 use xolhn_core::model::{
     FeedKind, FeedPage, SearchFilter, SearchHit, SearchResults, SearchSort, Story, StoryThread,
-    current_unix_timestamp,
 };
 use xolhn_core::settings::{
     AppSettings, DEFAULT_FONT_SIZE_PX, LineHeightDensity, MAX_FONT_SIZE_PX, MIN_FONT_SIZE_PX,
@@ -32,19 +30,21 @@ use xolhn_core::settings::{
 use xolhn_core::theme::ThemeId;
 
 use crate::fonts;
-use crate::pull_to_refresh::{PullToRefreshState, PullToRefreshTarget, pull_to_refresh};
-use crate::smooth_scroll::{SmoothScrollState, SmoothScrollTarget, smooth_scroll};
+use crate::smooth_scroll::SmoothScrollState;
 use crate::state::{
-    AppPaths, ChromeCallback, LoadState, MobileTab, PreparedSearchHit, PreparedThread,
-    VisibleCommentRow, compute_comment_collapse_splice, flatten_comments_prepared,
+    AppPaths, ChromeCallback, LoadState, MobileTab, PreparedBlock, PreparedSearchHit,
+    PreparedThread, VisibleCommentRow, compute_comment_collapse_splice, flatten_comments_prepared,
     parse_selftext_blocks,
 };
 use crate::theme_bridge::{self, UiColors, rgba_hex};
 
-use super::reader_pane::{self, ReaderCallbacks, ReaderToolbarState};
-use super::search_view::{self, SearchCallbacks};
+use super::reader_pane::{
+    self, ReaderCallbacks, ReaderPaneState, ReaderPaneView, ReaderStatusSnapshot,
+    ReaderToolbarState,
+};
+use super::search_view::{SearchCallbacks, SearchPaneState, SearchPaneView};
 use super::settings_view::{self, SettingsCallbacks, SettingsScrollHandles};
-use super::story_list;
+use super::story_list::{FeedCallbacks, FeedEmptyStatus, FeedPaneState, FeedPaneView};
 
 const READER_KEY_CONTEXT: &str = "XolhnReader";
 const READER_SHORTCUT_CONTEXT: &str = "XolhnReader && !Input";
@@ -147,10 +147,10 @@ pub struct XolhnApp {
     last_jumped_root_child: Option<usize>,
     active_thread_task: Option<Task<()>>,
     cached_visible_comments: Arc<Vec<VisibleCommentRow>>,
-    cached_selftext_blocks: Arc<Vec<ContentBlock>>,
+    cached_selftext_blocks: Arc<Vec<PreparedBlock>>,
     cached_loaded_comment_count: usize,
     cached_all_comment_ids: Arc<Vec<u64>>,
-    parsed_comment_blocks: HashMap<u64, Arc<Vec<ContentBlock>>>,
+    parsed_comment_blocks: HashMap<u64, Arc<Vec<PreparedBlock>>>,
     comment_subtree_counts: HashMap<u64, usize>,
 
     // Search state
@@ -177,24 +177,18 @@ pub struct XolhnApp {
     toast: Option<String>,
     toast_req_id: u64,
 
-    // Virtualized list states & scroll handles
-    feed_list_state: ListState,
-    reader_list_state: ListState,
-    search_list_state: ListState,
+    // Isolated pane entities & settings scroll handles
+    feed_pane: Entity<FeedPaneView>,
+    reader_pane: Entity<ReaderPaneView>,
+    search_pane: Entity<SearchPaneView>,
     settings_scroll: ScrollHandle,
     ui_fonts_scroll: UniformListScrollHandle,
     mono_fonts_scroll: UniformListScrollHandle,
 
-    // Smooth-scroll & pull-to-refresh states
-    feed_smooth_scroll: SmoothScrollState,
-    reader_smooth_scroll: SmoothScrollState,
-    search_smooth_scroll: SmoothScrollState,
+    // Settings smooth-scroll states
     settings_smooth_scroll: SmoothScrollState,
     ui_fonts_smooth_scroll: SmoothScrollState,
     mono_fonts_smooth_scroll: SmoothScrollState,
-    feed_pull_to_refresh: PullToRefreshState,
-    reader_pull_to_refresh: PullToRefreshState,
-    search_pull_to_refresh: PullToRefreshState,
 }
 
 impl XolhnApp {
@@ -230,7 +224,7 @@ impl XolhnApp {
                     let query = input.read(cx).value().trim().to_string();
                     this.focus_handle.focus(window, cx);
                     if query.is_empty() {
-                        this.reset_search_results();
+                        this.reset_search_results(cx);
                         if !is_compact_layout(window) {
                             this.search_mode = false;
                         }
@@ -247,7 +241,7 @@ impl XolhnApp {
                 }
                 InputEvent::Change => {
                     if input.read(cx).value().trim().is_empty() {
-                        this.reset_search_results();
+                        this.reset_search_results(cx);
                         if !is_compact_layout(window) {
                             this.search_mode = false;
                         }
@@ -259,6 +253,43 @@ impl XolhnApp {
         );
 
         let initial_compact = is_compact_layout(window);
+        let initial_colors = UiColors::from(settings.theme);
+        let initial_mono_override = settings
+            .mono_font_family
+            .as_deref()
+            .map(|font| SharedString::from(font.to_string()));
+        let feed_callbacks = Self::build_feed_callbacks(cx);
+        let reader_callbacks = Self::build_reader_callbacks(cx);
+        let search_callbacks = Self::build_search_callbacks(cx);
+
+        let feed_pane = cx.new(|_| {
+            FeedPaneView::new(
+                feed_callbacks,
+                initial_colors,
+                initial_mono_override,
+                settings.smooth_scrolling,
+                initial_compact,
+            )
+        });
+        let reader_pane = cx.new(|_| {
+            ReaderPaneView::new(
+                reader_callbacks,
+                initial_colors,
+                settings.clone(),
+                initial_compact,
+            )
+        });
+        let search_input_for_pane = search_input.clone();
+        let search_pane = cx.new(|cx| {
+            SearchPaneView::new(
+                search_input_for_pane,
+                search_callbacks,
+                initial_colors,
+                settings.smooth_scrolling,
+                initial_compact,
+                cx,
+            )
+        });
 
         let mut app = Self {
             api,
@@ -319,22 +350,16 @@ impl XolhnApp {
             toast: None,
             toast_req_id: 0,
 
-            feed_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
-            reader_list_state: ListState::new(0, ListAlignment::Top, px(320.)),
-            search_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
+            feed_pane,
+            reader_pane,
+            search_pane,
             settings_scroll: ScrollHandle::new(),
             ui_fonts_scroll: UniformListScrollHandle::new(),
             mono_fonts_scroll: UniformListScrollHandle::new(),
 
-            feed_smooth_scroll: SmoothScrollState::new(),
-            reader_smooth_scroll: SmoothScrollState::new(),
-            search_smooth_scroll: SmoothScrollState::new(),
             settings_smooth_scroll: SmoothScrollState::new(),
             ui_fonts_smooth_scroll: SmoothScrollState::new(),
             mono_fonts_smooth_scroll: SmoothScrollState::new(),
-            feed_pull_to_refresh: PullToRefreshState::new(),
-            reader_pull_to_refresh: PullToRefreshState::new(),
-            search_pull_to_refresh: PullToRefreshState::new(),
         };
 
         app.load_feed(FeedKind::Top, 0, false, false, cx);
@@ -342,13 +367,16 @@ impl XolhnApp {
     }
 
     // -------------------------------------------------------------------------
-    // Async Data Loading & State Transitions
+    // Isolated Pane Synchronization & Async Data Loading
     // -------------------------------------------------------------------------
 
-    fn cancel_all_smooth_scrolls(&self) {
-        self.feed_smooth_scroll.cancel();
-        self.reader_smooth_scroll.cancel();
-        self.search_smooth_scroll.cancel();
+    fn cancel_all_smooth_scrolls(&self, cx: &mut Context<Self>) {
+        self.feed_pane
+            .update(cx, |pane, _| pane.cancel_smooth_scroll());
+        self.reader_pane
+            .update(cx, |pane, _| pane.cancel_smooth_scroll());
+        self.search_pane
+            .update(cx, |pane, _| pane.cancel_smooth_scroll());
         self.settings_smooth_scroll.cancel();
         self.ui_fonts_smooth_scroll.cancel();
         self.mono_fonts_smooth_scroll.cancel();
@@ -358,38 +386,89 @@ impl XolhnApp {
         self.last_is_compact.unwrap_or_else(gpui_kit::is_mobile)
     }
 
-    fn expected_reader_item_count(&self, is_mobile: bool) -> usize {
-        reader_pane::reader_list_item_count(
-            self.active_story_ref().is_some(),
-            self.cached_visible_comments.len(),
-            self.thread_state.is_error(),
-            is_mobile,
-        )
+    fn sync_feed_pane(&self, cx: &mut Context<Self>) {
+        let next = FeedPaneState {
+            active_feed: self.active_feed,
+            empty_status: FeedEmptyStatus::from_load_state(&self.feed_state),
+            stories: Arc::clone(&self.stories),
+            selected_story_id: self.selected_story_id,
+            has_more: self.has_more_feed_pages(),
+            loading_more: self.loading_more_feed,
+            refreshing: self.feed_refreshing,
+            colors: UiColors::from(self.settings.theme),
+            mono_font_override: self
+                .settings
+                .mono_font_family
+                .as_deref()
+                .map(|font| SharedString::from(font.to_string())),
+            smooth_scrolling: self.settings.smooth_scrolling,
+            is_mobile: self.current_is_mobile(),
+        };
+        self.feed_pane.update(cx, |pane, cx| {
+            pane.sync_state(next, cx);
+        });
     }
 
-    fn expected_feed_item_count(&self) -> usize {
-        if self.stories.is_empty() {
-            0
-        } else {
-            self.stories.len() + 1
-        }
+    fn sync_reader_pane(&self, cx: &mut Context<Self>) {
+        let active_story = self.active_story_arc();
+        let loaded_comment_count = self.cached_loaded_comment_count;
+        let comment_count = active_story
+            .as_deref()
+            .map(|story| story.num_comments.max(loaded_comment_count))
+            .unwrap_or(loaded_comment_count);
+        let is_job = active_story
+            .as_deref()
+            .is_some_and(|story| reader_pane::is_job_story(story, &self.thread_state));
+
+        let next = ReaderPaneState {
+            story: active_story,
+            status: ReaderStatusSnapshot::from_load_state(&self.thread_state),
+            is_job,
+            selftext_blocks: Arc::clone(&self.cached_selftext_blocks),
+            visible_comments: Arc::clone(&self.cached_visible_comments),
+            toolbar: ReaderToolbarState {
+                comment_count,
+                loaded_comment_count,
+                sort: self.settings.comment_sort,
+                all_collapsed: self.all_collapsed,
+                refreshing: self.thread_refreshing,
+            },
+            colors: UiColors::from(self.settings.theme),
+            settings: self.settings.clone(),
+            is_mobile: self.current_is_mobile(),
+        };
+        self.reader_pane.update(cx, |pane, cx| {
+            pane.sync_state(next, cx);
+        });
     }
 
-    fn expected_search_item_count(&self) -> usize {
-        let has_more = self
-            .search_state
-            .data()
-            .is_some_and(|res| res.page + 1 < res.nb_pages);
-        search_view::search_list_item_count(
-            self.search_hits.len(),
-            self.search_state.is_error(),
-            has_more,
-        )
+    fn sync_search_pane(&self, cx: &mut Context<Self>) {
+        let next = SearchPaneState {
+            filter: self.search_filter,
+            sort: self.search_sort,
+            results: self.search_state.clone(),
+            hits: Arc::clone(&self.search_hits),
+            loading_more: self.loading_more_search,
+            refreshing: self.search_refreshing,
+            selected_story_id: self.selected_story_id,
+            colors: UiColors::from(self.settings.theme),
+            smooth_scrolling: self.settings.smooth_scrolling,
+            is_mobile: self.current_is_mobile(),
+        };
+        self.search_pane.update(cx, |pane, cx| {
+            pane.sync_state(next, cx);
+        });
     }
 
-    fn reset_reader_list_state(&self, is_mobile: bool) {
-        self.reader_list_state
-            .reset_with_uniform_height(self.expected_reader_item_count(is_mobile), px(110.));
+    fn sync_all_panes(&self, cx: &mut Context<Self>) {
+        self.sync_feed_pane(cx);
+        self.sync_reader_pane(cx);
+        self.sync_search_pane(cx);
+    }
+
+    fn reset_reader_list_state(&self, cx: &mut Context<Self>) {
+        self.sync_reader_pane(cx);
+        self.reader_pane.update(cx, |pane, _| pane.reset_list());
     }
 
     fn rebuild_cached_visible_comments(&mut self) {
@@ -421,10 +500,8 @@ impl XolhnApp {
 
         if append {
             self.loading_more_feed = true;
-            if !self.stories.is_empty() {
-                let tail = self.stories.len();
-                self.feed_list_state.remeasure_items(tail..(tail + 1));
-            }
+            self.sync_feed_pane(cx);
+            self.feed_pane.update(cx, |pane, _| pane.remeasure_tail());
         } else {
             self.loading_more_feed = false;
             self.feed_refreshing = force_refresh && !self.stories.is_empty();
@@ -432,13 +509,12 @@ impl XolhnApp {
                 self.stories = Arc::new(Vec::new());
                 self.feed_page = 0;
                 self.feed_nb_pages = 0;
-                self.feed_smooth_scroll.cancel();
-                self.feed_pull_to_refresh.reset();
-                self.feed_list_state.reset(0);
+                self.feed_pane.update(cx, |pane, _| pane.reset_empty());
             }
             if !force_refresh || self.stories.is_empty() {
                 self.feed_state = LoadState::Loading;
             }
+            self.sync_feed_pane(cx);
         }
         cx.notify();
 
@@ -472,18 +548,12 @@ impl XolhnApp {
                             app.feed_state = LoadState::Loaded(feed_page);
 
                             let new_len = app.stories.len();
-                            if append && prev_len > 0 && new_len > prev_len {
-                                let added = new_len - prev_len;
-                                app.feed_list_state
-                                    .splice(prev_len..(prev_len + 1), added + 1);
-                            } else if append && prev_len > 0 {
-                                app.feed_list_state
-                                    .remeasure_items(prev_len..(prev_len + 1));
+                            app.sync_feed_pane(cx);
+                            if append {
+                                app.feed_pane
+                                    .update(cx, |pane, _| pane.splice_appended(prev_len, new_len));
                             } else {
-                                app.feed_list_state.reset_with_uniform_height(
-                                    app.expected_feed_item_count(),
-                                    px(68.),
-                                );
+                                app.feed_pane.update(cx, |pane, _| pane.reset_list());
                             }
 
                             if !append
@@ -497,13 +567,15 @@ impl XolhnApp {
                         Err(err) => {
                             let msg = err.to_string();
                             if append && !app.stories.is_empty() {
-                                let tail = app.stories.len();
-                                app.feed_list_state.remeasure_items(tail..(tail + 1));
+                                app.sync_feed_pane(cx);
+                                app.feed_pane.update(cx, |pane, _| pane.remeasure_tail());
                                 app.show_toast(format!("Could not load more: {msg}"), cx);
                             } else if force_refresh && !app.stories.is_empty() {
+                                app.sync_feed_pane(cx);
                                 app.show_toast(format!("Refresh failed: {msg}"), cx);
                             } else {
                                 app.feed_state = LoadState::Error(msg);
+                                app.sync_feed_pane(cx);
                             }
                         }
                     }
@@ -526,6 +598,7 @@ impl XolhnApp {
 
         let collapsed_snapshot = if refreshing_same {
             self.thread_refreshing = true;
+            self.sync_reader_pane(cx);
             self.collapsed_ids.clone()
         } else {
             self.thread_refreshing = false;
@@ -543,9 +616,11 @@ impl XolhnApp {
                     .as_deref()
                     .and_then(|s| s.text_html.as_deref()),
             );
-            self.reader_smooth_scroll.cancel();
-            self.reader_pull_to_refresh.reset();
-            self.reset_reader_list_state(self.current_is_mobile());
+            self.reader_pane.update(cx, |pane, _| {
+                pane.cancel_smooth_scroll();
+                pane.reset_pull_to_refresh();
+            });
+            self.reset_reader_list_state(cx);
             HashSet::new()
         };
         cx.notify();
@@ -606,15 +681,16 @@ impl XolhnApp {
                                     .cached_all_comment_ids
                                     .iter()
                                     .all(|id| app.collapsed_ids.contains(id));
-                            app.reset_reader_list_state(app.current_is_mobile());
+                            app.reset_reader_list_state(cx);
                         }
                         Err(err) => {
                             let msg = err.to_string();
                             if refreshing_same {
+                                app.sync_reader_pane(cx);
                                 app.show_toast(format!("Thread refresh failed: {msg}"), cx);
                             } else {
                                 app.thread_state = LoadState::Error(msg);
-                                app.reset_reader_list_state(app.current_is_mobile());
+                                app.reset_reader_list_state(cx);
                             }
                         }
                     }
@@ -633,7 +709,7 @@ impl XolhnApp {
     ) {
         let query = self.search_input.read(cx).value().trim().to_string();
         if query.is_empty() {
-            self.reset_search_results();
+            self.reset_search_results(cx);
             cx.notify();
             return;
         }
@@ -645,10 +721,8 @@ impl XolhnApp {
 
         if append {
             self.loading_more_search = true;
-            let total = self.expected_search_item_count();
-            if total > 0 {
-                self.search_list_state.remeasure_items((total - 1)..total);
-            }
+            self.sync_search_pane(cx);
+            self.search_pane.update(cx, |pane, _| pane.remeasure_tail());
         } else {
             self.loading_more_search = false;
             let refreshing_existing = force_refresh && !self.search_hits.is_empty();
@@ -659,10 +733,9 @@ impl XolhnApp {
                 self.search_page = 0;
                 self.search_nb_pages = 0;
                 self.search_state = LoadState::Loading;
-                self.search_smooth_scroll.cancel();
-                self.search_pull_to_refresh.reset();
-                self.search_list_state.reset(0);
+                self.search_pane.update(cx, |pane, _| pane.reset_empty());
             }
+            self.sync_search_pane(cx);
         }
         cx.notify();
 
@@ -694,7 +767,7 @@ impl XolhnApp {
                     match result {
                         Ok((results, prepared_hits)) => {
                             let prev_hit_count = app.search_hits.len();
-                            let prev_total = app.expected_search_item_count();
+                            let prev_total = app.search_pane.read(cx).expected_item_count();
                             app.search_page = results.page;
                             app.search_nb_pages = results.nb_pages;
                             if append {
@@ -706,28 +779,27 @@ impl XolhnApp {
                             }
                             app.search_state = LoadState::Loaded(results);
 
-                            let new_total = app.expected_search_item_count();
-                            if append && prev_hit_count > 0 && prev_total >= prev_hit_count {
-                                let new_tail = new_total.saturating_sub(prev_hit_count);
-                                app.search_list_state
-                                    .splice(prev_hit_count..prev_total, new_tail);
+                            app.sync_search_pane(cx);
+                            if append {
+                                app.search_pane.update(cx, |pane, _| {
+                                    pane.splice_appended(prev_hit_count, prev_total);
+                                });
                             } else {
-                                app.search_list_state
-                                    .reset_with_uniform_height(new_total, px(96.));
+                                app.search_pane.update(cx, |pane, _| pane.reset_list());
                             }
                         }
                         Err(err) => {
                             let msg = err.to_string();
                             if append && !app.search_hits.is_empty() {
-                                let total = app.expected_search_item_count();
-                                if total > 0 {
-                                    app.search_list_state.remeasure_items((total - 1)..total);
-                                }
+                                app.sync_search_pane(cx);
+                                app.search_pane.update(cx, |pane, _| pane.remeasure_tail());
                                 app.show_toast(format!("Could not load more results: {msg}"), cx);
                             } else if force_refresh && !app.search_hits.is_empty() {
+                                app.sync_search_pane(cx);
                                 app.show_toast(format!("Search refresh failed: {msg}"), cx);
                             } else {
                                 app.search_state = LoadState::Error(msg);
+                                app.sync_search_pane(cx);
                             }
                         }
                     }
@@ -737,7 +809,7 @@ impl XolhnApp {
         ));
     }
 
-    fn reset_search_results(&mut self) {
+    fn reset_search_results(&mut self, cx: &mut Context<Self>) {
         self.search_req_id = self.search_req_id.wrapping_add(1);
         self.active_search_task = None;
         self.search_state = LoadState::Idle;
@@ -747,16 +819,15 @@ impl XolhnApp {
         self.search_nb_pages = 0;
         self.loading_more_search = false;
         self.search_refreshing = false;
-        self.search_smooth_scroll.cancel();
-        self.search_pull_to_refresh.reset();
-        self.search_list_state.reset(0);
+        self.search_pane.update(cx, |pane, _| pane.reset_empty());
+        self.sync_search_pane(cx);
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_input.update(cx, |input, cx| {
             input.clean(window, cx);
         });
-        self.reset_search_results();
+        self.reset_search_results(cx);
         if !is_compact_layout(window) {
             self.search_mode = false;
             self.focus_handle.focus(window, cx);
@@ -791,6 +862,9 @@ impl XolhnApp {
         if open_mobile_thread {
             self.mobile_showing_thread = true;
         }
+        self.selected_story_id = Some(story_id);
+        self.sync_feed_pane(cx);
+        self.sync_search_pane(cx);
         self.load_thread(story_id, false, cx);
     }
 
@@ -861,34 +935,29 @@ impl XolhnApp {
 
         let old_rows = Arc::clone(&self.cached_visible_comments);
         self.rebuild_cached_visible_comments();
-        self.reader_smooth_scroll.cancel();
         let is_mobile = self.current_is_mobile();
-        let expected_after = self.expected_reader_item_count(is_mobile);
-
-        if let Some((old_range, new_count)) = compute_comment_collapse_splice(
+        let expected_before = reader_pane::reader_list_item_count(
+            self.active_story_ref().is_some(),
+            old_rows.len(),
+            self.thread_state.is_error(),
+            is_mobile,
+        );
+        let splice = compute_comment_collapse_splice(
             &old_rows,
             &self.cached_visible_comments,
             comment_id,
             reader_pane::READER_HEADER_ITEM_COUNT,
-        ) {
-            let expected_before = reader_pane::reader_list_item_count(
-                self.active_story_ref().is_some(),
-                old_rows.len(),
-                self.thread_state.is_error(),
-                is_mobile,
-            );
-            if self.reader_list_state.item_count() == expected_before
-                && old_range.end <= expected_before
-            {
-                self.reader_list_state.splice(old_range, new_count);
+        );
+
+        self.sync_reader_pane(cx);
+        self.reader_pane.update(cx, |pane, _| {
+            pane.cancel_smooth_scroll();
+            if let Some((old_range, new_count)) = splice {
+                pane.splice_comments(old_range, new_count, expected_before);
             } else {
-                self.reader_list_state
-                    .reset_with_uniform_height(expected_after, px(110.));
+                pane.reset_list();
             }
-        } else {
-            self.reader_list_state
-                .reset_with_uniform_height(expected_after, px(110.));
-        }
+        });
         cx.notify();
     }
 
@@ -904,9 +973,10 @@ impl XolhnApp {
         } else {
             self.collapsed_ids.clear();
         }
-        self.reader_smooth_scroll.cancel();
+        self.reader_pane
+            .update(cx, |pane, _| pane.cancel_smooth_scroll());
         self.rebuild_cached_visible_comments();
-        self.reset_reader_list_state(self.current_is_mobile());
+        self.reset_reader_list_state(cx);
         cx.notify();
     }
 
@@ -915,9 +985,10 @@ impl XolhnApp {
         self.last_jumped_root_child = None;
         let is_mobile = is_compact_layout(window);
         self.last_is_compact = Some(is_mobile);
-        self.reader_smooth_scroll.cancel();
+        self.reader_pane
+            .update(cx, |pane, _| pane.cancel_smooth_scroll());
         self.rebuild_cached_visible_comments();
-        self.reset_reader_list_state(is_mobile);
+        self.reset_reader_list_state(cx);
         let label = self.settings.comment_sort.label();
         self.apply_and_save_settings(Some(window), cx);
         self.show_toast(format!("Comments sorted by {label}"), cx);
@@ -925,9 +996,14 @@ impl XolhnApp {
 
     fn jump_to_next_root_comment(&mut self, cx: &mut Context<Self>) {
         let header_offset = reader_pane::READER_HEADER_ITEM_COUNT;
-        let top = self.reader_list_state.logical_scroll_top().item_ix;
-        let max_y = self.reader_list_state.max_offset_for_scrollbar().y;
-        let offset_y = self.reader_list_state.scroll_px_offset_for_scrollbar().y;
+        let (top, max_y, offset_y) = {
+            let list_state = self.reader_pane.read(cx).list_state();
+            (
+                list_state.logical_scroll_top().item_ix,
+                list_state.max_offset_for_scrollbar().y,
+                list_state.scroll_px_offset_for_scrollbar().y,
+            )
+        };
         let at_bottom = max_y > px(0.) && offset_y <= -max_y + px(4.);
         if let Some(child_idx) = next_root_comment_child_index(
             &self.cached_visible_comments,
@@ -937,12 +1013,8 @@ impl XolhnApp {
             at_bottom,
         ) {
             self.last_jumped_root_child = Some(child_idx);
-            self.reader_smooth_scroll.cancel();
-            self.reader_list_state.scroll_to(ListOffset {
-                item_ix: child_idx,
-                offset_in_item: px(0.),
-            });
-            cx.notify();
+            self.reader_pane
+                .update(cx, |pane, cx| pane.scroll_to_item(child_idx, cx));
         }
     }
 
@@ -963,9 +1035,10 @@ impl XolhnApp {
             cb(self.settings.theme.palette());
         }
 
-        self.reader_list_state.remeasure();
-        self.feed_list_state.remeasure();
-        self.search_list_state.remeasure();
+        self.sync_all_panes(cx);
+        self.reader_pane.update(cx, |pane, _| pane.remeasure());
+        self.feed_pane.update(cx, |pane, _| pane.remeasure());
+        self.search_pane.update(cx, |pane, _| pane.remeasure());
 
         let seq = self.settings_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let latest_seq = Arc::clone(&self.settings_save_seq);
@@ -1040,7 +1113,7 @@ impl XolhnApp {
             self.mobile_tab = MobileTab::Search;
         } else {
             if self.show_settings {
-                self.cancel_all_smooth_scrolls();
+                self.cancel_all_smooth_scrolls(cx);
             }
             self.show_settings = false;
         }
@@ -1075,8 +1148,8 @@ impl XolhnApp {
                 });
             let next_idx = step_index(current, self.search_hits.len(), delta);
             self.selected_search_index = Some(next_idx);
-            self.search_smooth_scroll.cancel();
-            self.search_list_state.scroll_to_reveal_item(next_idx);
+            self.search_pane
+                .update(cx, |pane, cx| pane.scroll_to_reveal_item(next_idx, cx));
             let target_id = search_hit_story_id(&self.search_hits[next_idx].hit);
             let snapshot = self.find_story_snapshot(target_id);
             self.select_story(target_id, snapshot, false, cx);
@@ -1091,8 +1164,8 @@ impl XolhnApp {
             .and_then(|id| self.stories.iter().position(|s| s.id == id));
         let next_idx = step_index(current, self.stories.len(), delta);
         let target = self.stories[next_idx].clone();
-        self.feed_smooth_scroll.cancel();
-        self.feed_list_state.scroll_to_reveal_item(next_idx);
+        self.feed_pane
+            .update(cx, |pane, cx| pane.scroll_to_reveal_item(next_idx, cx));
         self.select_story(target.id, Some(target), false, cx);
     }
 
@@ -1164,7 +1237,7 @@ impl XolhnApp {
                 MobileTab::Settings
             };
         } else {
-            self.cancel_all_smooth_scrolls();
+            self.cancel_all_smooth_scrolls(cx);
             self.show_settings = !self.show_settings;
             if !self.show_settings {
                 self.focus_handle.focus(window, cx);
@@ -1226,7 +1299,7 @@ impl XolhnApp {
         cx: &mut Context<Self>,
     ) {
         if self.show_settings {
-            self.cancel_all_smooth_scrolls();
+            self.cancel_all_smooth_scrolls(cx);
             self.show_settings = false;
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -1252,36 +1325,48 @@ impl XolhnApp {
     // Child View Callbacks
     // -------------------------------------------------------------------------
 
-    fn build_reader_callbacks(&self, is_mobile: bool, cx: &Context<Self>) -> ReaderCallbacks {
+    fn build_feed_callbacks(cx: &Context<Self>) -> FeedCallbacks {
+        let weak_select = cx.weak_entity();
+        let weak_open = cx.weak_entity();
+        let weak_more = cx.weak_entity();
+        let weak_refresh = cx.weak_entity();
+
+        FeedCallbacks {
+            on_select: Rc::new(move |story_id, window, cx| {
+                let is_mobile = is_compact_layout(window);
+                let _ = weak_select.update(cx, |app, cx| {
+                    app.select_story(story_id, None, is_mobile, cx);
+                });
+            }),
+            on_open_url: Rc::new(move |url, _window, cx| {
+                let _ = weak_open.update(cx, |app, cx| {
+                    app.open_external_url(url, cx);
+                });
+            }),
+            on_load_more: Rc::new(move |_window, cx| {
+                let _ = weak_more.update(cx, |app, cx| {
+                    if !app.loading_more_feed && app.has_more_feed_pages() {
+                        app.load_feed(app.active_feed, app.feed_page + 1, true, false, cx);
+                    }
+                });
+            }),
+            on_refresh: Rc::new(move |_window, cx| {
+                let _ = weak_refresh.update(cx, |app, cx| {
+                    app.load_feed(app.active_feed, 0, false, true, cx);
+                });
+            }),
+        }
+    }
+
+    fn build_reader_callbacks(cx: &Context<Self>) -> ReaderCallbacks {
         let weak_open = cx.weak_entity();
         let weak_sort = cx.weak_entity();
         let weak_collapse_all = cx.weak_entity();
         let weak_refresh = cx.weak_entity();
         let weak_toggle_comment = cx.weak_entity();
         let weak_retry = cx.weak_entity();
-
-        let on_back = if is_mobile {
-            let weak_back = cx.weak_entity();
-            Some(Rc::new(move |_window: &mut Window, cx: &mut App| {
-                let _ = weak_back.update(cx, |app, cx| {
-                    app.mobile_showing_thread = false;
-                    cx.notify();
-                });
-            }) as Rc<dyn Fn(&mut Window, &mut App)>)
-        } else {
-            None
-        };
-
-        let on_next_root = if is_mobile {
-            let weak_next = cx.weak_entity();
-            Some(Rc::new(move |_window: &mut Window, cx: &mut App| {
-                let _ = weak_next.update(cx, |app, cx| {
-                    app.jump_to_next_root_comment(cx);
-                });
-            }) as Rc<dyn Fn(&mut Window, &mut App)>)
-        } else {
-            None
-        };
+        let weak_back = cx.weak_entity();
+        let weak_next = cx.weak_entity();
 
         ReaderCallbacks {
             on_open_url: Rc::new(move |url, _window, cx| {
@@ -1318,12 +1403,21 @@ impl XolhnApp {
                     }
                 });
             }),
-            on_back,
-            on_next_root,
+            on_back: Some(Rc::new(move |_window: &mut Window, cx: &mut App| {
+                let _ = weak_back.update(cx, |app, cx| {
+                    app.mobile_showing_thread = false;
+                    cx.notify();
+                });
+            })),
+            on_next_root: Some(Rc::new(move |_window: &mut Window, cx: &mut App| {
+                let _ = weak_next.update(cx, |app, cx| {
+                    app.jump_to_next_root_comment(cx);
+                });
+            })),
         }
     }
 
-    fn build_search_callbacks(&self, is_mobile: bool, cx: &Context<Self>) -> SearchCallbacks {
+    fn build_search_callbacks(cx: &Context<Self>) -> SearchCallbacks {
         let weak_submit = cx.weak_entity();
         let weak_refresh = cx.weak_entity();
         let weak_clear = cx.weak_entity();
@@ -1357,6 +1451,7 @@ impl XolhnApp {
                         if !app.search_input.read(cx).value().trim().is_empty() {
                             app.run_search(0, false, false, cx);
                         } else {
+                            app.sync_search_pane(cx);
                             cx.notify();
                         }
                     }
@@ -1368,11 +1463,13 @@ impl XolhnApp {
                     if !app.search_input.read(cx).value().trim().is_empty() {
                         app.run_search(0, false, false, cx);
                     } else {
+                        app.sync_search_pane(cx);
                         cx.notify();
                     }
                 });
             }),
-            on_select_story: Rc::new(move |story_id, _window, cx| {
+            on_select_story: Rc::new(move |story_id, window, cx| {
+                let is_mobile = is_compact_layout(window);
                 let _ = weak_select.update(cx, |app, cx| {
                     app.select_story(story_id, None, is_mobile, cx);
                 });
@@ -1408,7 +1505,7 @@ impl XolhnApp {
             let weak_close = cx.weak_entity();
             Some(Rc::new(move |window: &mut Window, cx: &mut App| {
                 let _ = weak_close.update(cx, |app, cx| {
-                    app.cancel_all_smooth_scrolls();
+                    app.cancel_all_smooth_scrolls(cx);
                     app.show_settings = false;
                     app.focus_handle.focus(window, cx);
                     cx.notify();
@@ -1451,7 +1548,7 @@ impl XolhnApp {
                 let _ = weak_smooth.update(cx, |app, cx| {
                     app.settings.smooth_scrolling = enabled;
                     if !enabled {
-                        app.cancel_all_smooth_scrolls();
+                        app.cancel_all_smooth_scrolls(cx);
                     }
                     app.apply_and_save_settings(Some(window), cx);
                     app.show_toast(
@@ -1502,20 +1599,15 @@ impl XolhnApp {
     // Desktop Layout Rendering
     // -------------------------------------------------------------------------
 
-    fn render_desktop_layout(
-        &self,
-        colors: &UiColors,
-        now_unix: i64,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_desktop_layout(&self, colors: &UiColors, cx: &Context<Self>) -> AnyElement {
         let top_bar = self.render_desktop_top_bar(colors, cx);
         let left_rail = self.render_desktop_rail(colors, cx);
         let middle_pane = if self.search_mode {
-            self.render_desktop_search_pane(colors, now_unix, cx)
+            self.render_desktop_search_pane(colors, cx)
         } else {
-            self.render_desktop_feed_pane(colors, now_unix, cx)
+            self.render_desktop_feed_pane(colors)
         };
-        let reader = self.render_reader(colors, false, now_unix, cx);
+        let reader = self.reader_pane.clone().cached(cached_fill_style());
 
         let mut body = div()
             .flex()
@@ -1810,14 +1902,8 @@ impl XolhnApp {
             .into_any_element()
     }
 
-    fn render_desktop_feed_pane(
-        &self,
-        colors: &UiColors,
-        now_unix: i64,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_desktop_feed_pane(&self, colors: &UiColors) -> AnyElement {
         let ui_colors = *colors;
-        let mono_font = self.resolve_mono_font(cx);
         let loaded_label = format!("{} loaded", self.stories.len());
 
         let header = h_flex()
@@ -1843,8 +1929,6 @@ impl XolhnApp {
                     .child(loaded_label),
             );
 
-        let list_body = self.render_feed_scroll_body(&ui_colors, &mono_font, false, now_unix, cx);
-
         v_flex()
             .id("desktop-feed-pane")
             .w(px(320.))
@@ -1855,16 +1939,17 @@ impl XolhnApp {
             .border_r_1()
             .border_color(ui_colors.border)
             .child(header)
-            .child(list_body)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.feed_pane.clone().cached(cached_fill_style())),
+            )
             .into_any_element()
     }
 
-    fn render_desktop_search_pane(
-        &self,
-        colors: &UiColors,
-        now_unix: i64,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_desktop_search_pane(&self, colors: &UiColors, cx: &Context<Self>) -> AnyElement {
         let ui_colors = *colors;
         let weak_back = cx.weak_entity();
 
@@ -1899,26 +1984,6 @@ impl XolhnApp {
                     }),
             );
 
-        let callbacks = self.build_search_callbacks(false, cx);
-        let search_panel = search_view::render_search_panel(
-            &self.search_input,
-            self.search_filter,
-            self.search_sort,
-            &self.search_state,
-            Arc::clone(&self.search_hits),
-            self.loading_more_search,
-            self.search_refreshing,
-            self.selected_story_id,
-            &ui_colors,
-            &self.search_list_state,
-            &self.search_smooth_scroll,
-            &self.search_pull_to_refresh,
-            self.settings.smooth_scrolling,
-            false,
-            now_unix,
-            callbacks,
-        );
-
         v_flex()
             .id("desktop-search-pane")
             .w(px(320.))
@@ -1929,7 +1994,13 @@ impl XolhnApp {
             .border_r_1()
             .border_color(ui_colors.border)
             .child(header)
-            .child(div().flex_1().min_h_0().w_full().child(search_panel))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.search_pane.clone().cached(cached_fill_style())),
+            )
             .into_any_element()
     }
 
@@ -1970,7 +2041,7 @@ impl XolhnApp {
             ))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 let _ = weak_dismiss.update(cx, |app, cx| {
-                    app.cancel_all_smooth_scrolls();
+                    app.cancel_all_smooth_scrolls(cx);
                     app.show_settings = false;
                     app.focus_handle.focus(window, cx);
                     cx.notify();
@@ -2005,7 +2076,6 @@ impl XolhnApp {
     fn render_mobile_layout(
         &self,
         colors: &UiColors,
-        now_unix: i64,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -2035,7 +2105,7 @@ impl XolhnApp {
             });
 
         if showing_thread {
-            let reader = self.render_reader(&ui_colors, true, now_unix, cx);
+            let reader = self.reader_pane.clone().cached(cached_fill_style());
             root = root.child(
                 div()
                     .flex_1()
@@ -2048,28 +2118,12 @@ impl XolhnApp {
             );
         } else {
             let body: AnyElement = match self.mobile_tab {
-                MobileTab::Feed => self.render_mobile_feed_pane(&ui_colors, now_unix, cx),
-                MobileTab::Search => {
-                    let callbacks = self.build_search_callbacks(true, cx);
-                    search_view::render_search_panel(
-                        &self.search_input,
-                        self.search_filter,
-                        self.search_sort,
-                        &self.search_state,
-                        Arc::clone(&self.search_hits),
-                        self.loading_more_search,
-                        self.search_refreshing,
-                        self.selected_story_id,
-                        &ui_colors,
-                        &self.search_list_state,
-                        &self.search_smooth_scroll,
-                        &self.search_pull_to_refresh,
-                        self.settings.smooth_scrolling,
-                        true,
-                        now_unix,
-                        callbacks,
-                    )
-                }
+                MobileTab::Feed => self.render_mobile_feed_pane(&ui_colors, cx),
+                MobileTab::Search => self
+                    .search_pane
+                    .clone()
+                    .cached(cached_fill_style())
+                    .into_any_element(),
                 MobileTab::Settings => {
                     let callbacks = self.build_settings_callbacks(true, cx);
                     settings_view::render_settings_panel(
@@ -2121,14 +2175,8 @@ impl XolhnApp {
         .into_any_element()
     }
 
-    fn render_mobile_feed_pane(
-        &self,
-        colors: &UiColors,
-        now_unix: i64,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn render_mobile_feed_pane(&self, colors: &UiColors, cx: &Context<Self>) -> AnyElement {
         let ui_colors = *colors;
-        let mono_font = self.resolve_mono_font(cx);
 
         let mut chip_row = h_flex()
             .id("mobile-feed-chips")
@@ -2188,15 +2236,19 @@ impl XolhnApp {
             );
         }
 
-        let list_body = self.render_feed_scroll_body(&ui_colors, &mono_font, true, now_unix, cx);
-
         v_flex()
             .id("mobile-feed-pane")
             .size_full()
             .min_h_0()
             .bg(ui_colors.bg)
             .child(chip_row)
-            .child(list_body)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.feed_pane.clone().cached(cached_fill_style())),
+            )
             .into_any_element()
     }
 
@@ -2279,238 +2331,6 @@ impl XolhnApp {
 
         nav.into_any_element()
     }
-
-    // -------------------------------------------------------------------------
-    // Shared Feed List & Reader Rendering
-    // -------------------------------------------------------------------------
-
-    fn render_feed_scroll_body(
-        &self,
-        colors: &UiColors,
-        mono_font: &str,
-        is_mobile: bool,
-        now_unix: i64,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let ui_colors = *colors;
-
-        if self.stories.is_empty() {
-            let state_el = match &self.feed_state {
-                LoadState::Idle | LoadState::Loading => story_list::render_list_loading(
-                    &format!("Loading {}…", self.active_feed.label()),
-                    &ui_colors,
-                ),
-                LoadState::Error(msg) => {
-                    let weak_retry = cx.weak_entity();
-                    let feed = self.active_feed;
-                    story_list::render_list_error(
-                        msg,
-                        &ui_colors,
-                        Rc::new(move |_window, cx| {
-                            let _ = weak_retry.update(cx, |app, cx| {
-                                app.load_feed(feed, 0, false, true, cx);
-                            });
-                        }),
-                    )
-                }
-                LoadState::Loaded(_) => story_list::render_list_empty(
-                    "No stories found",
-                    "Try refreshing or selecting another feed.",
-                    &ui_colors,
-                ),
-            };
-
-            let scroll_box = div()
-                .id(if is_mobile {
-                    "mobile-feed-scroll"
-                } else {
-                    "desktop-feed-scroll"
-                })
-                .size_full()
-                .overflow_y_scroll()
-                .child(state_el);
-
-            let weak_refresh = cx.weak_entity();
-            let feed = self.active_feed;
-            let pull_empty = pull_to_refresh(
-                if is_mobile {
-                    "mobile-feed-empty-ptr"
-                } else {
-                    "desktop-feed-empty-ptr"
-                },
-                scroll_box,
-                PullToRefreshTarget::AlwaysAtTop,
-                &self.feed_pull_to_refresh,
-                self.feed_refreshing,
-                &ui_colors,
-                Rc::new(move |_window, cx| {
-                    let _ = weak_refresh.update(cx, |app, cx| {
-                        app.load_feed(feed, 0, false, true, cx);
-                    });
-                }),
-            );
-
-            return div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(pull_empty)
-                .into_any_element();
-        }
-
-        let stories = Arc::clone(&self.stories);
-        let story_count = stories.len();
-        let selected_id = self.selected_story_id;
-        let mono_family = mono_font.to_string();
-        let has_more = self.has_more_feed_pages();
-        let loading_more = self.loading_more_feed;
-
-        let weak_select = cx.weak_entity();
-        let on_select: super::IdCallback = Rc::new(move |story_id, _window, cx| {
-            let _ = weak_select.update(cx, |app, cx| {
-                app.select_story(story_id, None, is_mobile, cx);
-            });
-        });
-
-        let weak_open = cx.weak_entity();
-        let on_open_url: super::UrlCallback = Rc::new(move |url, _window, cx| {
-            let _ = weak_open.update(cx, |app, cx| {
-                app.open_external_url(url, cx);
-            });
-        });
-
-        let weak_more = cx.weak_entity();
-        let on_load_more: super::ActionCallback = Rc::new(move |_window, cx| {
-            let _ = weak_more.update(cx, |app, cx| {
-                if !app.loading_more_feed && app.has_more_feed_pages() {
-                    app.load_feed(app.active_feed, app.feed_page + 1, true, false, cx);
-                }
-            });
-        });
-
-        let list_el = list(self.feed_list_state.clone(), move |ix, _window, _cx| {
-            if ix < story_count {
-                let story = &stories[ix];
-                let selected = selected_id == Some(story.id);
-                if is_mobile {
-                    story_list::render_mobile_story_card(
-                        story,
-                        selected,
-                        &ui_colors,
-                        now_unix,
-                        &mono_family,
-                        on_open_url.clone(),
-                        on_select.clone(),
-                    )
-                } else {
-                    story_list::render_desktop_story_row(
-                        ix + 1,
-                        story,
-                        selected,
-                        &ui_colors,
-                        now_unix,
-                        &mono_family,
-                        on_select.clone(),
-                        on_open_url.clone(),
-                    )
-                }
-            } else if ix == story_count {
-                story_list::render_feed_footer(
-                    has_more,
-                    loading_more,
-                    &ui_colors,
-                    on_load_more.clone(),
-                )
-            } else {
-                div().into_any_element()
-            }
-        })
-        .size_full();
-
-        let smooth_list = smooth_scroll(
-            list_el,
-            SmoothScrollTarget::List(self.feed_list_state.clone()),
-            &self.feed_smooth_scroll,
-            self.settings.smooth_scrolling,
-        );
-
-        let weak_refresh = cx.weak_entity();
-        let feed = self.active_feed;
-        let pull_list = pull_to_refresh(
-            if is_mobile {
-                "mobile-feed-ptr"
-            } else {
-                "desktop-feed-ptr"
-            },
-            smooth_list,
-            PullToRefreshTarget::List(self.feed_list_state.clone()),
-            &self.feed_pull_to_refresh,
-            self.feed_refreshing,
-            &ui_colors,
-            Rc::new(move |_window, cx| {
-                let _ = weak_refresh.update(cx, |app, cx| {
-                    app.load_feed(feed, 0, false, true, cx);
-                });
-            }),
-        );
-
-        div()
-            .id(if is_mobile {
-                "mobile-feed-scroll"
-            } else {
-                "desktop-feed-scroll"
-            })
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_hidden()
-            .child(pull_list)
-            .vertical_scrollbar(&self.feed_list_state)
-            .into_any_element()
-    }
-
-    fn render_reader(
-        &self,
-        colors: &UiColors,
-        is_mobile: bool,
-        now_unix: i64,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let active_story = self.active_story_arc();
-        let loaded_comment_count = self.cached_loaded_comment_count;
-        let comment_count = active_story
-            .as_deref()
-            .map(|story| story.num_comments.max(loaded_comment_count))
-            .unwrap_or(loaded_comment_count);
-
-        let toolbar = ReaderToolbarState {
-            comment_count,
-            loaded_comment_count,
-            sort: self.settings.comment_sort,
-            all_collapsed: self.all_collapsed,
-            refreshing: self.thread_refreshing,
-        };
-        let callbacks = self.build_reader_callbacks(is_mobile, cx);
-
-        reader_pane::render_reader_pane(
-            active_story,
-            &self.thread_state,
-            Arc::clone(&self.cached_selftext_blocks),
-            Arc::clone(&self.cached_visible_comments),
-            &toolbar,
-            colors,
-            &self.settings,
-            &self.reader_list_state,
-            &self.reader_smooth_scroll,
-            &self.reader_pull_to_refresh,
-            is_mobile,
-            now_unix,
-            callbacks,
-        )
-    }
 }
 
 impl Focusable for XolhnApp {
@@ -2522,29 +2342,14 @@ impl Focusable for XolhnApp {
 impl Render for XolhnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = UiColors::from(self.settings.theme);
-        let now_unix = current_unix_timestamp();
         let is_compact = is_compact_layout(window);
 
         if self.last_is_compact != Some(is_compact) {
             self.last_is_compact = Some(is_compact);
-            self.reset_reader_list_state(is_compact);
-            self.feed_list_state.remeasure();
-            self.search_list_state.remeasure();
-        }
-        let expected_reader = self.expected_reader_item_count(is_compact);
-        if self.reader_list_state.item_count() != expected_reader {
-            self.reader_list_state
-                .reset_with_uniform_height(expected_reader, px(110.));
-        }
-        let expected_feed = self.expected_feed_item_count();
-        if self.feed_list_state.item_count() != expected_feed {
-            self.feed_list_state
-                .reset_with_uniform_height(expected_feed, px(68.));
-        }
-        let expected_search = self.expected_search_item_count();
-        if self.search_list_state.item_count() != expected_search {
-            self.search_list_state
-                .reset_with_uniform_height(expected_search, px(96.));
+            self.sync_all_panes(cx);
+            self.reader_pane.update(cx, |pane, _| pane.reset_list());
+            self.feed_pane.update(cx, |pane, _| pane.remeasure());
+            self.search_pane.update(cx, |pane, _| pane.remeasure());
         }
 
         let resolved_ui_font = self
@@ -2554,9 +2359,9 @@ impl Render for XolhnApp {
             .unwrap_or_else(|| cx.theme().font_family.to_string());
 
         let content = if is_compact {
-            self.render_mobile_layout(&colors, now_unix, window, cx)
+            self.render_mobile_layout(&colors, window, cx)
         } else {
-            self.render_desktop_layout(&colors, now_unix, cx)
+            self.render_desktop_layout(&colors, cx)
         };
 
         div()
@@ -2591,6 +2396,10 @@ impl Render for XolhnApp {
 // -----------------------------------------------------------------------------
 // Pure Helper Functions & Small Reusable Chrome Elements
 // -----------------------------------------------------------------------------
+
+fn cached_fill_style() -> StyleRefinement {
+    StyleRefinement::default().size_full()
+}
 
 fn is_compact_layout(window: &Window) -> bool {
     gpui_kit::is_mobile() || window.bounds().size.width < px(COMPACT_BREAKPOINT_PX)
@@ -2845,8 +2654,7 @@ mod tests {
     fn sample_row(id: u64, depth: usize, root_index: usize) -> VisibleCommentRow {
         VisibleCommentRow {
             id,
-            author: Some("bob".to_string()),
-            text_html: "<p>hi</p>".to_string(),
+            author: Some(SharedString::new_static("bob")),
             blocks: Arc::new(Vec::new()),
             created_at_i: 1_700_000_000,
             depth,
@@ -2855,6 +2663,8 @@ mod tests {
             is_op: false,
             root_index,
             has_children: false,
+            collapse_indicator: SharedString::new_static("[-]"),
+            toggle_aria_label: SharedString::new_static("Collapse comment by bob"),
         }
     }
 
