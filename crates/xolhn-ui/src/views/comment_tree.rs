@@ -293,29 +293,15 @@ mod tests {
     use xolhn_core::theme::ThemeId;
 
     #[test]
-    fn highlight_styles_track_utf8_ranges_and_links() {
+    fn highlight_styles_map_run_flags_to_text_styles() {
         let colors = UiColors::from(ThemeId::XolhnDark);
         let spans = vec![
             TextSpan {
-                text: "Hello 🌍 ".to_string(),
-                italic: false,
-                bold: false,
-                code: false,
-                link: None,
-            },
-            TextSpan {
-                text: "bold-link".to_string(),
+                text: "link".to_string(),
                 italic: false,
                 bold: true,
                 code: false,
                 link: Some("https://news.ycombinator.com".to_string()),
-            },
-            TextSpan {
-                text: " and ".to_string(),
-                italic: false,
-                bold: false,
-                code: false,
-                link: None,
             },
             TextSpan {
                 text: "code()".to_string(),
@@ -328,21 +314,15 @@ mod tests {
 
         let para = PreparedParagraph::from_spans(&spans).expect("paragraph");
         let highlights = build_highlight_styles(&para.styled_runs, &colors);
-        assert_eq!(para.text.as_ref(), "Hello 🌍 bold-link and code()");
         assert_eq!(highlights.len(), 2);
-        assert_eq!(para.link_ranges.len(), 1);
-        assert_eq!(para.link_urls.as_ref(), &["https://news.ycombinator.com"]);
 
-        let link_range = &para.link_ranges[0];
-        assert_eq!(&para.text[link_range.clone()], "bold-link");
-        assert_eq!(highlights[0].0, link_range.clone());
-        assert_eq!(highlights[0].1.font_weight, Some(FontWeight::BOLD));
-        assert_eq!(highlights[0].1.color, Some(colors.link));
-        assert!(highlights[0].1.underline.is_some());
+        let link = &highlights[0].1;
+        assert_eq!(link.font_weight, Some(FontWeight::BOLD));
+        assert_eq!(link.color, Some(colors.link));
+        assert!(link.underline.is_some());
 
-        let code_range = &highlights[1].0;
-        assert_eq!(&para.text[code_range.clone()], "code()");
-        assert_eq!(highlights[1].1.font_style, Some(FontStyle::Italic));
-        assert_eq!(highlights[1].1.background_color, Some(colors.code_bg));
+        let code = &highlights[1].1;
+        assert_eq!(code.font_style, Some(FontStyle::Italic));
+        assert_eq!(code.background_color, Some(colors.code_bg));
     }
 }

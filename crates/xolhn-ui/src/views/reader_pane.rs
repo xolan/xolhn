@@ -251,6 +251,7 @@ impl Render for ReaderPaneView {
             .as_deref()
             .map(|font| SharedString::from(font.to_string()))
             .unwrap_or_else(|| cx.theme().mono_font_family.clone());
+        let custom_mono = self.settings.mono_font_family.is_some();
         let line_height_mult = self.settings.line_height_density.multiplier();
         let a11y_active = window.is_a11y_active();
         let now_unix = current_unix_timestamp();
@@ -269,6 +270,7 @@ impl Render for ReaderPaneView {
                 line_height_mult,
                 ui_font,
                 mono_font,
+                custom_mono,
                 self.settings.smooth_scrolling,
                 a11y_active,
                 &self.list_state,
@@ -290,6 +292,7 @@ impl Render for ReaderPaneView {
                 line_height_mult,
                 ui_font,
                 mono_font,
+                custom_mono,
                 self.settings.smooth_scrolling,
                 a11y_active,
                 &self.list_state,
@@ -343,6 +346,7 @@ fn render_mobile_header_card(
     line_height_mult: f32,
     ui_font: Option<&SharedString>,
     mono_font: &SharedString,
+    custom_mono: bool,
     a11y_active: bool,
     now_unix: i64,
     callbacks: &ReaderCallbacks,
@@ -368,7 +372,8 @@ fn render_mobile_header_card(
         .cursor_pointer()
         .text_size(rems(0.8))
         .text_color(colors.link)
-        .font_family(mono_font.clone())
+        // Domain text keeps the UI font unless the user picked a mono font.
+        .when(custom_mono, |this| this.font_family(mono_font.clone()))
         .on_click(move |_, window, cx| {
             (on_open_banner)(effective_url.clone(), window, cx);
         })
@@ -489,6 +494,7 @@ fn render_mobile_reader(
     line_height_mult: f32,
     ui_font: Option<SharedString>,
     mono_font: SharedString,
+    custom_mono: bool,
     smooth_scrolling: bool,
     a11y_active: bool,
     list_state: &ListState,
@@ -570,6 +576,7 @@ fn render_mobile_reader(
                 line_height_mult,
                 ui_font_for_list.as_ref(),
                 &mono_font,
+                custom_mono,
                 a11y_active,
                 now_unix,
                 &callbacks,
@@ -699,6 +706,7 @@ fn render_desktop_header_and_toolbar(
     line_height_mult: f32,
     ui_font: Option<&SharedString>,
     mono_font: &SharedString,
+    custom_mono: bool,
     a11y_active: bool,
     now_unix: i64,
     callbacks: &ReaderCallbacks,
@@ -723,7 +731,8 @@ fn render_desktop_header_and_toolbar(
         .rounded(px(4.))
         .text_size(rems(0.76))
         .text_color(colors.link)
-        .font_family(mono_font.clone())
+        // Domain text keeps the UI font unless the user picked a mono font.
+        .when(custom_mono, |this| this.font_family(mono_font.clone()))
         .child(story.display_domain());
 
     let hn_thread_url = format!("https://news.ycombinator.com/item?id={}", story.id);
@@ -891,6 +900,7 @@ fn render_desktop_reader(
     line_height_mult: f32,
     ui_font: Option<SharedString>,
     mono_font: SharedString,
+    custom_mono: bool,
     smooth_scrolling: bool,
     a11y_active: bool,
     list_state: &ListState,
@@ -914,6 +924,7 @@ fn render_desktop_reader(
                 line_height_mult,
                 ui_font_for_list.as_ref(),
                 &mono_font,
+                custom_mono,
                 a11y_active,
                 now_unix,
                 &callbacks,
