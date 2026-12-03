@@ -74,7 +74,9 @@ mise run doctor
 
 ### CI & Releases
 
-GitHub Actions workflows live in [.github/workflows/ci.yml](.github/workflows/ci.yml) (Linux and Windows) and [.github/workflows/release.yml](.github/workflows/release.yml) (auto-releases `v<version>` on `main` when the workspace version in [Cargo.toml](Cargo.toml) has no matching git tag yet). Android builds are skipped on CI for now and built/sideloaded locally.
+GitHub Actions workflows live in [.github/workflows/ci.yml](.github/workflows/ci.yml) (Linux and Windows), [.github/workflows/android.yml](.github/workflows/android.yml) (`arm64-v8a` release APK; runs on pull requests that touch Rust, Android, or build files), and [.github/workflows/release.yml](.github/workflows/release.yml) (auto-releases `v<version>` on `main` when the workspace version in [Cargo.toml](Cargo.toml) has no matching git tag yet).
+
+Each GitHub Release ships the Linux and Windows archives plus `xolhn-<version>-android-arm64-v8a.apk`, each with a `.sha256`. The APK is not signed with a release key yet: CI signs it with the runner's throwaway debug key so it can be sideloaded, which means each release carries a different signature. To update from an earlier release APK, uninstall the old one first.
 
 ## Sideloading on a Physical Android Device
 
@@ -119,12 +121,12 @@ Physical Android phones (`arm64-v8a`, Android 8.0 / API 26+) can be installed ei
 
 ### 3. Option B: Install APK Directly on the Phone (No USB Debugging)
 
-1. Build and package a versioned `arm64-v8a` APK into `dist/`:
+1. Download `xolhn-<version>-android-arm64-v8a.apk` from the [latest GitHub Release](https://github.com/xolan/xolhn/releases/latest), or build and package one into `dist/` yourself:
    ```fish
    mise run package:android
    ```
-2. Transfer `dist/xolhn-<version>-android-arm64-v8a.apk` to your phone (USB file transfer, LocalSend, etc.).
-3. Tap the `.apk` file in the phone's file manager and allow **Install unknown apps** when prompted.
+2. Transfer the `.apk` to your phone (USB file transfer, LocalSend, etc.), or download it on the phone directly.
+3. Tap the `.apk` file in the phone's file manager and allow **Install unknown apps** when prompted. If Android reports a signature conflict with an installed XolHN, uninstall it first (release APKs are debug-key signed for now; see [CI & Releases](#ci--releases)).
 
 ## Project Documents
 

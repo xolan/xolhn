@@ -11,6 +11,9 @@ import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -219,9 +222,30 @@ public class GpuiActivity extends GpuiInputActivity {
         }
     }
 
+    /**
+     * End the process once the native side has shut down.
+     *
+     * Android can destroy this Activity and keep the process cached, for
+     * example after the app sat in the background for a while or after Back
+     * finished it. The next launch then creates a new Activity in the same
+     * process, and android-activity starts a second {@code android_main}.
+     * gpui-mobile keeps its AndroidApp, platform, and NATIVE_INITIALIZED in
+     * process-wide OnceLocks that cannot be set again, so that second run gets
+     * the old platform, which already quit on Destroy: the splash dismisses
+     * onto a window that never draws, until the user force-quits the app.
+     *
+     * {@code super.onDestroy()} blocks until {@code android_main} has returned,
+     * so nothing native is running here. Killing the process on the next
+     * main-loop turn, after the destroy is reported, makes every later launch
+     * a cold start.
+     */
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        new Handler(Looper.getMainLooper()).post(() -> {
+            Log.i("GpuiActivity", "Activity destroyed; ending process so the next launch starts fresh");
+            Process.killProcess(Process.myPid());
+        });
     }
 
     /**

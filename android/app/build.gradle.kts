@@ -18,7 +18,7 @@ android {
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
         ?: workspaceVersion
-        ?: "1.0.4"
+        ?: "1.0.5"
     val semverParts = appVersionName
         .substringBefore("-")
         .substringBefore("+")

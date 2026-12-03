@@ -87,9 +87,16 @@ jobs:
           name: dist-${{ matrix.target }}
           path: dist/*
 
+  build-android:
+    name: Android
+    needs: [check, ci]
+    uses: ./.github/workflows/android.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+
   release:
     name: Create GitHub Release
-    needs: [check, build-desktop]
+    needs: [check, build-desktop, build-android]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
