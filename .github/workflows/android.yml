@@ -1,0 +1,62 @@
+name: Android
+
+on:
+  pull_request:
+    paths:
+      - "android/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "mise.toml"
+      - ".github/workflows/android.yml"
+  workflow_call:
+    inputs:
+      version:
+        description: "Version string used in the packaged APK file name"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+
+jobs:
+  apk:
+    name: Build APK (arm64-v8a)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust java android-sdk cargo:cargo-ndk
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+      - name: Install Android SDK components
+        run: mise run setup:android
+      - name: Package APK
+        env:
+          XOLHN_VERSION: ${{ inputs.version }}
+        # Without a release keystore in the environment, Gradle signs the
+        # release APK with the runner's throwaway debug key so it can still be
+        # sideloaded. Installing over a build signed with another key needs an
+        # uninstall first.
+        run: mise run package:android
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-android-arm64-v8a
+          path: dist/*
+          if-no-files-found: error
