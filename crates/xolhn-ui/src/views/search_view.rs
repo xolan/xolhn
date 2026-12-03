@@ -4,8 +4,9 @@ use super::{ActionCallback, IdCallback, SearchFilterCallback, UrlCallback};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Entity, InteractiveElement as _, IntoElement as _, ListState, MouseButton,
-    ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ListAlignment, ListState,
+    MouseButton, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -14,12 +15,15 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use xolhn_core::model::{
     SearchCommentHit, SearchFilter, SearchHit, SearchResults, SearchSort, Story,
+    current_unix_timestamp,
 };
 
 use crate::pull_to_refresh::{PullToRefreshState, PullToRefreshTarget, pull_to_refresh};
 use crate::smooth_scroll::{SmoothScrollState, SmoothScrollTarget, smooth_scroll};
 use crate::state::{LoadState, PreparedSearchHit};
 use crate::theme_bridge::UiColors;
+
+const SEARCH_ITEM_HEIGHT_HINT_PX: f32 = 96.0;
 
 /// Returns the number of list items rendered in [`gpui::list`] when search hits are non-empty.
 pub fn search_list_item_count(
@@ -46,12 +50,222 @@ pub struct SearchCallbacks {
     pub on_load_more: ActionCallback,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_search_panel(
-    search_input: &Entity<InputState>,
+/// Snapshot of display state pushed from `XolhnApp` into [`SearchPaneView`].
+/// Page counters the search pane needs from `SearchResults`, without copying the hit list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchPageInfo {
+    pub page: usize,
+    pub nb_pages: usize,
+    pub nb_hits: usize,
+}
+
+impl SearchPageInfo {
+    pub fn from_load_state(state: &LoadState<SearchResults>) -> LoadState<Self> {
+        match state {
+            LoadState::Idle => LoadState::Idle,
+            LoadState::Loading => LoadState::Loading,
+            LoadState::Error(err) => LoadState::Error(err.clone()),
+            LoadState::Loaded(res) => LoadState::Loaded(Self {
+                page: res.page,
+                nb_pages: res.nb_pages,
+                nb_hits: res.nb_hits,
+            }),
+        }
+    }
+}
+
+pub struct SearchPaneState {
+    pub filter: SearchFilter,
+    pub sort: SearchSort,
+    pub results: LoadState<SearchPageInfo>,
+    pub hits: Arc<Vec<PreparedSearchHit>>,
+    pub loading_more: bool,
+    pub refreshing: bool,
+    pub selected_story_id: Option<u64>,
+    pub colors: UiColors,
+    pub smooth_scrolling: bool,
+    pub is_mobile: bool,
+}
+
+/// Isolated GPUI view entity for the search toolbar and virtualized results list. The search
+/// input row is deliberately not part of it; see [`render_search_header`].
+///
+/// Owning `ListState` inside its own entity ensures scrolling search results only re-renders
+/// the search pane while sibling cached panes (reader) replay from GPUI's view cache.
+pub struct SearchPaneView {
     filter: SearchFilter,
     sort: SearchSort,
-    results: &LoadState<SearchResults>,
+    results: LoadState<SearchPageInfo>,
+    hits: Arc<Vec<PreparedSearchHit>>,
+    loading_more: bool,
+    refreshing: bool,
+    selected_story_id: Option<u64>,
+    colors: UiColors,
+    smooth_scrolling: bool,
+    is_mobile: bool,
+    callbacks: SearchCallbacks,
+    list_state: ListState,
+    smooth_scroll: SmoothScrollState,
+    pull_to_refresh: PullToRefreshState,
+}
+
+impl SearchPaneView {
+    pub fn new(
+        callbacks: SearchCallbacks,
+        colors: UiColors,
+        smooth_scrolling: bool,
+        is_mobile: bool,
+    ) -> Self {
+        Self {
+            filter: SearchFilter::default(),
+            sort: SearchSort::default(),
+            results: LoadState::Idle,
+            hits: Arc::new(Vec::new()),
+            loading_more: false,
+            refreshing: false,
+            selected_story_id: None,
+            colors,
+            smooth_scrolling,
+            is_mobile,
+            callbacks,
+            list_state: ListState::new(0, ListAlignment::Top, px(0.)),
+            smooth_scroll: SmoothScrollState::new(),
+            pull_to_refresh: PullToRefreshState::new(),
+        }
+    }
+
+    pub fn expected_item_count(&self) -> usize {
+        let has_more = self
+            .results
+            .data()
+            .is_some_and(|res| res.page + 1 < res.nb_pages);
+        search_list_item_count(self.hits.len(), self.results.is_error(), has_more)
+    }
+
+    /// Applies `next` and re-renders only if something the pane shows changed.
+    pub fn sync_state(&mut self, next: SearchPaneState, cx: &mut Context<Self>) {
+        // Exhaustive destructure: adding a field to `SearchPaneState` fails to compile here
+        // until it is compared and stored.
+        let SearchPaneState {
+            filter,
+            sort,
+            results,
+            hits,
+            loading_more,
+            refreshing,
+            selected_story_id,
+            colors,
+            smooth_scrolling,
+            is_mobile,
+        } = next;
+        let unchanged = self.filter == filter
+            && self.sort == sort
+            && self.results == results
+            && Arc::ptr_eq(&self.hits, &hits)
+            && self.loading_more == loading_more
+            && self.refreshing == refreshing
+            && self.selected_story_id == selected_story_id
+            && self.colors == colors
+            && self.smooth_scrolling == smooth_scrolling
+            && self.is_mobile == is_mobile;
+        if unchanged {
+            return;
+        }
+        self.filter = filter;
+        self.sort = sort;
+        self.results = results;
+        self.hits = hits;
+        self.loading_more = loading_more;
+        self.refreshing = refreshing;
+        self.selected_story_id = selected_story_id;
+        self.colors = colors;
+        self.smooth_scrolling = smooth_scrolling;
+        self.is_mobile = is_mobile;
+        cx.notify();
+    }
+
+    pub fn reset_empty(&self) {
+        self.smooth_scroll.cancel();
+        self.pull_to_refresh.reset();
+        self.list_state.reset(0);
+    }
+
+    pub fn reset_list(&self) {
+        self.list_state
+            .reset_with_uniform_height(self.expected_item_count(), px(SEARCH_ITEM_HEIGHT_HINT_PX));
+    }
+
+    pub fn splice_appended(&self, prev_hit_count: usize, prev_total: usize) {
+        let new_total = self.expected_item_count();
+        if prev_hit_count > 0 && prev_total >= prev_hit_count {
+            let new_tail = new_total.saturating_sub(prev_hit_count);
+            self.list_state.splice(prev_hit_count..prev_total, new_tail);
+        } else {
+            self.reset_list();
+        }
+    }
+
+    pub fn remeasure_tail(&self) {
+        let total = self.expected_item_count();
+        if total > 0 {
+            self.list_state.remeasure_items((total - 1)..total);
+        }
+    }
+
+    pub fn remeasure(&self) {
+        self.list_state.remeasure();
+    }
+
+    pub fn cancel_smooth_scroll(&self) {
+        self.smooth_scroll.cancel();
+    }
+
+    pub fn scroll_to_reveal_item(&self, idx: usize, cx: &mut Context<Self>) {
+        self.smooth_scroll.cancel();
+        self.list_state.scroll_to_reveal_item(idx);
+        cx.notify();
+    }
+}
+
+impl Render for SearchPaneView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let expected = self.expected_item_count();
+        if self.list_state.item_count() != expected {
+            // Fallback only: the app should already have spliced or reset the list right after
+            // syncing. Landing here resets the scroll position, so flag the missed update.
+            log::warn!(
+                "search pane list count {} != expected {expected}; resetting list",
+                self.list_state.item_count()
+            );
+            self.list_state
+                .reset_with_uniform_height(expected, px(SEARCH_ITEM_HEIGHT_HINT_PX));
+        }
+
+        render_search_panel(
+            self.filter,
+            self.sort,
+            &self.results,
+            Arc::clone(&self.hits),
+            self.loading_more,
+            self.refreshing,
+            self.selected_story_id,
+            &self.colors,
+            &self.list_state,
+            &self.smooth_scroll,
+            &self.pull_to_refresh,
+            self.smooth_scrolling,
+            self.is_mobile,
+            current_unix_timestamp(),
+            self.callbacks.clone(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_search_panel(
+    filter: SearchFilter,
+    sort: SearchSort,
+    results: &LoadState<SearchPageInfo>,
     hits: Arc<Vec<PreparedSearchHit>>,
     loading_more: bool,
     refreshing: bool,
@@ -66,15 +280,6 @@ pub fn render_search_panel(
     callbacks: SearchCallbacks,
 ) -> AnyElement {
     let ui_colors = *colors;
-    let has_active_state = !results.is_idle() || !hits.is_empty();
-
-    let header = render_search_header(
-        search_input,
-        has_active_state,
-        &ui_colors,
-        is_mobile,
-        &callbacks,
-    );
     let toolbar = render_filter_sort_toolbar(filter, sort, results, &ui_colors, &callbacks);
     let body = render_results_body(
         results,
@@ -98,13 +303,15 @@ pub fn render_search_panel(
         .min_h_0()
         .bg(ui_colors.bg)
         .text_color(ui_colors.text)
-        .child(header)
         .child(toolbar)
         .child(body)
         .into_any_element()
 }
 
-fn render_search_header(
+/// Search input row. Rendered by the app, outside the cached [`SearchPaneView`]: the embedded
+/// `InputState` view notifies on every keystroke and cursor blink, and GPUI marks its ancestors
+/// dirty, so keeping it outside lets the results list replay from the view cache.
+pub fn render_search_header(
     search_input: &Entity<InputState>,
     has_active_state: bool,
     colors: &UiColors,
@@ -178,7 +385,7 @@ fn render_search_header(
 fn render_filter_sort_toolbar(
     active_filter: SearchFilter,
     sort: SearchSort,
-    results: &LoadState<SearchResults>,
+    results: &LoadState<SearchPageInfo>,
     colors: &UiColors,
     callbacks: &SearchCallbacks,
 ) -> AnyElement {
@@ -280,7 +487,7 @@ fn render_filter_sort_toolbar(
 
 #[allow(clippy::too_many_arguments)]
 fn render_results_body(
-    results: &LoadState<SearchResults>,
+    results: &LoadState<SearchPageInfo>,
     hits: Arc<Vec<PreparedSearchHit>>,
     loading_more: bool,
     refreshing: bool,
