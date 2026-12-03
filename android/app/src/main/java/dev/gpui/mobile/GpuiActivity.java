@@ -235,14 +235,18 @@ public class GpuiActivity extends GpuiInputActivity {
      * onto a window that never draws, until the user force-quits the app.
      *
      * {@code super.onDestroy()} blocks until {@code android_main} has returned,
-     * so nothing native is running here. Killing the process on the next
-     * main-loop turn, after the destroy is reported, makes every later launch
-     * a cold start.
+     * so nothing native is running here. The kill runs at the front of the
+     * main queue, after the current destroy transaction finishes and before
+     * any launch already queued behind it, so a launch in a later transaction
+     * is a cold start. A relaunch that recreates the Activity inside the same
+     * transaction (a config change not in {@code configChanges}) still starts
+     * on the stale state first; the kill then ends it and Android restarts
+     * the visible Activity in a fresh process.
      */
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        new Handler(Looper.getMainLooper()).post(() -> {
+        new Handler(Looper.getMainLooper()).postAtFrontOfQueue(() -> {
             Log.i("GpuiActivity", "Activity destroyed; ending process so the next launch starts fresh");
             Process.killProcess(Process.myPid());
         });
